@@ -163,6 +163,166 @@ defmodule McpHouse.ClientTest do
     assert {:error, :incomplete_stream} = Client.call_tool(client, "unfinished", %{})
   end
 
+  test "filters invalid modern tools and accepts a listed definition without listing again" do
+    annotated = annotated_tool("echo", "Region")
+    invalid = annotated_tool("invalid", "invalid header")
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "server/discover"} = request ->
+          discover(conn, request)
+
+        conn, %{"method" => "tools/list", "params" => %{"cursor" => "first"}} = request ->
+          reply(conn, request, %{
+            "tools" => [annotated, invalid, %{"name" => nil}],
+            "nextCursor" => "next"
+          })
+
+        conn, %{"method" => "tools/call"} = request ->
+          assert get_req_header(conn, "mcp-name") == ["echo"]
+          assert get_req_header(conn, "mcp-param-region") == ["west"]
+          assert request["params"]["arguments"] == %{"settings" => %{"region" => "west"}}
+          reply(conn, request, %{"content" => []})
+      end)
+
+    assert {:ok, client} = Client.connect(url)
+
+    assert {:ok, %{"tools" => [^annotated], "nextCursor" => "next"}} =
+             Client.list_tools(client, cursor: "first")
+
+    assert {:ok, %{"content" => []}} =
+             Client.call_tool(client, annotated, %{settings: %{region: "west"}})
+
+    assert {:error, :invalid_tool_headers} = Client.call_tool(client, invalid, %{})
+  end
+
+  test "refreshes an unknown tool through cursor pages after a header mismatch" do
+    test_process = self()
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "server/discover"} = request ->
+          discover(conn, request)
+
+        conn, %{"method" => "tools/list", "params" => %{"cursor" => "next"}} = request ->
+          reply(conn, request, %{"tools" => [annotated_tool("echo", "Region")]})
+
+        conn, %{"method" => "tools/list"} = request ->
+          reply(conn, request, %{"tools" => [], "nextCursor" => "next"})
+
+        conn, %{"method" => "tools/call"} = request ->
+          send(test_process, {:arguments, request["params"]["arguments"]})
+
+          case get_req_header(conn, "mcp-param-region") do
+            [] -> header_mismatch(conn, request)
+            ["west"] -> reply(conn, request, %{"content" => []})
+          end
+      end)
+
+    assert {:ok, client} = Client.connect(url)
+
+    region =
+      Jason.Fragment.new(fn _options ->
+        if Process.get(:encoded_region) do
+          ~s("east")
+        else
+          Process.put(:encoded_region, true)
+          ~s("west")
+        end
+      end)
+
+    assert {:ok, %{"content" => []}} =
+             Client.call_tool(client, "echo", %{"settings" => %{"region" => region}})
+
+    assert_received {:arguments, %{"settings" => %{"region" => "west"}}}
+    assert_received {:arguments, %{"settings" => %{"region" => "west"}}}
+    refute_received {:arguments, _}
+  end
+
+  test "returns the original mismatch if listing makes no progress" do
+    test_process = self()
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "server/discover"} = request ->
+          discover(conn, request)
+
+        conn, %{"method" => "tools/list"} = request ->
+          reply(conn, request, %{"tools" => [], "nextCursor" => "repeat"})
+
+        conn, %{"method" => "tools/call"} = request ->
+          send(test_process, :called)
+          header_mismatch(conn, request)
+      end)
+
+    assert {:ok, client} = Client.connect(url)
+    assert {:error, {:rpc, %{"code" => -32_020}}} = Client.call_tool(client, "echo", %{})
+    assert_received :called
+    refute_received :called
+  end
+
+  for {description, status, tool_form, expected_attempts} <- [
+        {"header mismatch on the retry", 400, :name, [[], ["west"]]},
+        {"unchanged headers", 400, :definition, [["west"]]},
+        {"RPC error with a successful HTTP status", 200, :name, [[]]}
+      ] do
+    @tag status: status, tool_form: tool_form, expected_attempts: expected_attempts
+    test "does not replay after #{description}", context do
+      test_process = self()
+      definition = annotated_tool("echo", "Region")
+
+      url =
+        endpoint(fn
+          conn, %{"method" => "server/discover"} = request ->
+            discover(conn, request)
+
+          conn, %{"method" => "tools/list"} = request ->
+            send(test_process, :listed)
+            reply(conn, request, %{"tools" => [definition]})
+
+          conn, %{"method" => "tools/call"} = request ->
+            send(test_process, {:called, get_req_header(conn, "mcp-param-region")})
+            header_mismatch(conn, request, context.status)
+        end)
+
+      tool = if context.tool_form == :name, do: "echo", else: definition
+      assert {:ok, client} = Client.connect(url)
+
+      assert {:error, {:rpc, %{"code" => -32_020}}} =
+               Client.call_tool(client, tool, %{"settings" => %{"region" => "west"}})
+
+      for headers <- context.expected_attempts do
+        assert_received {:called, ^headers}
+      end
+
+      refute_received {:called, _}
+      if context.status == 200, do: refute_received(:listed)
+    end
+  end
+
+  defp annotated_tool(name, header) do
+    %{
+      "name" => name,
+      "inputSchema" => %{
+        "type" => "object",
+        "properties" => %{
+          "settings" => %{
+            "type" => "object",
+            "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => header}}
+          }
+        }
+      }
+    }
+  end
+
+  defp header_mismatch(conn, request, status \\ 400) do
+    json(conn, status, %{
+      "jsonrpc" => "2.0",
+      "id" => request["id"],
+      "error" => %{"code" => -32_020, "message" => "Header mismatch"}
+    })
+  end
+
   defp endpoint(handler) do
     plug = fn conn, _opts ->
       assert conn.method == "POST"

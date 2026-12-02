@@ -10,10 +10,17 @@ defmodule McpHouse.Client.ToolHeaders do
 
   def annotations(schema), do: collect([{[], schema}], %{})
 
-  def for_arguments(schema, arguments) do
-    with {:ok, annotations} <- annotations(schema) do
-      render(annotations, arguments)
+  def for_arguments(schema, json) do
+    case annotations(schema) do
+      {:ok, annotations} -> render_json(annotations, json)
+      {:error, _reason} -> {:error, :invalid_tool_headers}
     end
+  end
+
+  defp render_json(annotations, _json) when map_size(annotations) == 0, do: {:ok, []}
+
+  defp render_json(annotations, json) do
+    with {:ok, arguments} <- Jason.decode(json), do: render(annotations, arguments)
   end
 
   defp render(annotations, arguments) do
@@ -46,19 +53,25 @@ defmodule McpHouse.Client.ToolHeaders do
 
   defp collect([_ | pending], annotations), do: collect(pending, annotations)
 
-  defp maybe_annotate([_ | _] = path, %{"x-mcp-header" => token, "type" => type}, annotations)
-       when is_binary(token) and type in ["string", "integer", "boolean"] do
+  defp maybe_annotate(path, %{"x-mcp-header" => _token}, _annotations) when path in [[], nil],
+    do: {:error, "annotation is outside a chain of properties"}
+
+  defp maybe_annotate(_path, %{"x-mcp-header" => token}, _annotations) when not is_binary(token),
+    do: {:error, "header name is not a string"}
+
+  defp maybe_annotate(path, %{"x-mcp-header" => token, "type" => type}, annotations)
+       when type in ["string", "integer", "boolean"] do
     key = String.downcase(token)
 
-    if Regex.match?(@token, token) and not Map.has_key?(annotations, key) do
-      {:ok, Map.put(annotations, key, Enum.reverse(path))}
-    else
-      {:error, :invalid_tool_headers}
+    cond do
+      not Regex.match?(@token, token) -> {:error, "header name is not an HTTP field-name token"}
+      Map.has_key?(annotations, key) -> {:error, "header name is duplicated"}
+      true -> {:ok, Map.put(annotations, key, Enum.reverse(path))}
     end
   end
 
   defp maybe_annotate(_path, %{"x-mcp-header" => _token}, _annotations),
-    do: {:error, :invalid_tool_headers}
+    do: {:error, "annotated property must have a string, integer, or boolean type"}
 
   defp maybe_annotate(_path, _schema, annotations), do: {:ok, annotations}
 

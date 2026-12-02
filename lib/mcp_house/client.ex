@@ -6,10 +6,14 @@ defmodule McpHouse.Client do
   processes. Each request opens and closes its own HTTP connection.
   """
 
+  require Logger
+
   alias McpHouse.Client.HTTP
+  alias McpHouse.Client.ToolHeaders
 
   @revision "2026-07-28"
   @handshake_revision "2025-11-25"
+  @max_tool_pages 64
   @meta_prefix "io.modelcontextprotocol/"
 
   @enforce_keys [:endpoint, :timeout, :client_info]
@@ -55,7 +59,14 @@ defmodule McpHouse.Client do
     params =
       Map.new(opts |> Keyword.take([:cursor]), fn {:cursor, cursor} -> {"cursor", cursor} end)
 
-    request(client, "tools/list", params, [], %{})
+    case request(client, "tools/list", params, [], %{}) do
+      {:ok, %{"tools" => tools} = result}
+      when client.protocol_version == @revision and is_list(tools) ->
+        {:ok, %{result | "tools" => Enum.filter(tools, &valid_tool?/1)}}
+
+      result ->
+        result
+    end
   end
 
   @doc """
@@ -65,23 +76,116 @@ defmodule McpHouse.Client do
   errors return `{:error, {:rpc, error}}`. Use `:progress_token` to request
   progress notifications. The client consumes those events while waiting for
   the final tool result.
-  """
-  def call_tool(%__MODULE__{} = client, name, arguments, opts \\ [])
-      when is_binary(name) and is_map(arguments) do
-    extra_meta =
-      case Keyword.fetch(opts, :progress_token) do
-        {:ok, token} -> %{"progressToken" => token}
-        :error -> %{}
-      end
 
+  Pass a tool definition from list_tools/2 to send annotated parameter
+  headers on the first attempt. On a 2026-07-28 header mismatch, the client
+  looks up the current definition and retries once if the headers changed.
+  """
+  def call_tool(%__MODULE__{} = client, tool, arguments, opts \\ []) when is_map(arguments) do
+    {name, schema} = tool_definition(tool)
+    meta = progress_meta(opts)
+
+    if client.protocol_version == @revision do
+      call_modern_tool(client, name, schema, arguments, meta)
+    else
+      send_tool_call(client, name, arguments, [], meta)
+    end
+  end
+
+  defp call_modern_tool(client, name, schema, arguments, meta) do
+    with {:ok, json} <- Jason.encode(arguments, maps: :strict),
+         {:ok, headers} <- ToolHeaders.for_arguments(schema, json) do
+      body = Jason.Fragment.new(json)
+
+      case send_tool_call(client, name, body, headers, meta) do
+        {:error, {:http_header_mismatch, error}} ->
+          refresh_tool_call(client, name, json, headers, meta, error)
+
+        result ->
+          result
+      end
+    end
+  end
+
+  defp tool_definition(name) when is_binary(name), do: {name, nil}
+
+  defp tool_definition(%{"name" => name} = tool) when is_binary(name),
+    do: {name, tool["inputSchema"]}
+
+  defp progress_meta(opts) do
+    case Keyword.fetch(opts, :progress_token) do
+      {:ok, token} -> %{"progressToken" => token}
+      :error -> %{}
+    end
+  end
+
+  defp valid_tool?(%{"name" => name} = tool) when is_binary(name) do
+    case ToolHeaders.annotations(tool["inputSchema"]) do
+      {:ok, _annotations} ->
+        true
+
+      {:error, reason} ->
+        Logger.warning(
+          "Excluding MCP tool #{inspect(name)} with an invalid x-mcp-header annotation: #{reason}"
+        )
+
+        false
+    end
+  end
+
+  defp valid_tool?(_tool), do: false
+
+  defp send_tool_call(client, name, arguments, headers, meta) do
     request(
       client,
       "tools/call",
       %{"name" => name, "arguments" => arguments},
-      [{"mcp-name", encode_header_value(name)}],
-      extra_meta
+      [{"mcp-name", ToolHeaders.encode_value(name)} | headers],
+      meta
     )
   end
+
+  defp refresh_tool_call(client, name, json, previous_headers, meta, error) do
+    deadline = System.monotonic_time(:millisecond) + client.timeout
+
+    with {:ok, tool} <- find_tool(client, name, [], MapSet.new(), deadline),
+         {:ok, headers} <- ToolHeaders.for_arguments(tool["inputSchema"], json),
+         false <- Map.new(headers) == Map.new(previous_headers) do
+      client
+      |> send_tool_call(name, Jason.Fragment.new(json), headers, meta)
+      |> rpc_error()
+    else
+      _ -> {:error, {:rpc, error}}
+    end
+  end
+
+  defp rpc_error({:error, {:http_header_mismatch, error}}), do: {:error, {:rpc, error}}
+  defp rpc_error(result), do: result
+
+  defp find_tool(client, name, opts, seen, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    with true <- remaining > 0 and MapSet.size(seen) < @max_tool_pages,
+         {:ok, %{"tools" => tools} = page} when is_list(tools) <-
+           list_tools(%{client | timeout: remaining}, opts) do
+      case Enum.find(tools, &match?(%{"name" => ^name}, &1)) do
+        nil -> find_tool_on_next_page(client, name, page["nextCursor"], seen, deadline)
+        tool -> {:ok, tool}
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp find_tool_on_next_page(client, name, cursor, seen, deadline) when is_binary(cursor) do
+    if MapSet.member?(seen, cursor) do
+      :error
+    else
+      find_tool(client, name, [cursor: cursor], MapSet.put(seen, cursor), deadline)
+    end
+  end
+
+  defp find_tool_on_next_page(_client, _name, _cursor, _seen, _deadline), do: :error
 
   @doc """
   Terminates a server-assigned HTTP session. Returns `:ok` for stateless
@@ -242,16 +346,11 @@ defmodule McpHouse.Client do
     envelope = if response == :notification, do: envelope, else: Map.put(envelope, "id", response)
 
     with {:ok, body} <- Jason.encode(envelope) do
-      HTTP.exchange(client.endpoint, "POST", headers, body, response, client.timeout)
-    end
-  end
+      result = HTTP.exchange(client.endpoint, "POST", headers, body, response, client.timeout)
 
-  defp encode_header_value(value) do
-    if Regex.match?(~r/\A[\x20-\x7e]*\z/, value) and value == String.trim(value) and
-         not Regex.match?(~r/\A=\?base64\?.*\?=\z/, value) do
-      value
-    else
-      "=?base64?" <> Base.encode64(value) <> "?="
+      if method == "tools/call" and client.protocol_version == @revision,
+        do: result,
+        else: rpc_error(result)
     end
   end
 end

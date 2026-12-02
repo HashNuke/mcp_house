@@ -27,7 +27,7 @@ defmodule McpHouse.Client.ToolHeadersTest do
       }
     }
 
-    assert {:ok, headers} = ToolHeaders.for_arguments(schema, args)
+    assert {:ok, headers} = headers_for(schema, args)
 
     assert Map.new(headers) == %{
              "mcp-param-region" => "west",
@@ -35,7 +35,7 @@ defmodule McpHouse.Client.ToolHeadersTest do
              "mcp-param-limit" => "12"
            }
 
-    assert {:ok, []} = ToolHeaders.for_arguments(schema, %{"config" => "not an object"})
+    assert {:ok, []} = headers_for(schema, %{"config" => "not an object"})
   end
 
   test "base64 wraps values that HTTP cannot carry verbatim" do
@@ -45,11 +45,11 @@ defmodule McpHouse.Client.ToolHeadersTest do
       expected = "=?base64?" <> Base.encode64(value) <> "?="
 
       assert {:ok, [{"mcp-param-label", ^expected}]} =
-               ToolHeaders.for_arguments(schema, %{"name" => value})
+               headers_for(schema, %{"name" => value})
     end
 
     assert {:ok, [{"mcp-param-label", ""}]} =
-             ToolHeaders.for_arguments(schema, %{"name" => ""})
+             headers_for(schema, %{"name" => ""})
   end
 
   test "uses decimal for integral floats and enforces the safe integer range" do
@@ -60,15 +60,15 @@ defmodule McpHouse.Client.ToolHeadersTest do
       expected = Integer.to_string(trunc(value))
 
       assert {:ok, [{"mcp-param-limit", ^expected}]} =
-               ToolHeaders.for_arguments(schema, %{"limit" => value})
+               headers_for(schema, %{"limit" => value})
     end
 
     assert {:error, :non_integral_header_value} =
-             ToolHeaders.for_arguments(schema, %{"limit" => 2.5})
+             headers_for(schema, %{"limit" => 2.5})
 
     for value <- [limit + 1, -limit - 1, (limit + 1) * 1.0] do
       assert {:error, :header_integer_out_of_range} =
-               ToolHeaders.for_arguments(schema, %{"limit" => value})
+               headers_for(schema, %{"limit" => value})
     end
   end
 
@@ -89,14 +89,18 @@ defmodule McpHouse.Client.ToolHeadersTest do
     ]
 
     for schema <- bad_schemas do
-      assert {:error, :invalid_tool_headers} = ToolHeaders.for_arguments(schema, %{})
+      assert {:error, :invalid_tool_headers} = headers_for(schema, %{})
     end
   end
 
   test "ignores instance data and reference strings during traversal" do
     value = annotated("string", "NotAnAnnotation")
     schema = %{"default" => value, "examples" => [value], "$ref" => "#/properties/x"}
-    assert {:ok, []} = ToolHeaders.for_arguments(schema, %{})
+    assert {:ok, []} = headers_for(schema, %{})
+  end
+
+  defp headers_for(schema, args) do
+    ToolHeaders.for_arguments(schema, Jason.encode!(args))
   end
 
   defp properties(children), do: %{"type" => "object", "properties" => children}

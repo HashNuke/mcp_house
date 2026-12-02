@@ -127,6 +127,10 @@ defmodule McpHouse.Client.HTTP do
 
   defp decode_message(data, id, %{status: status, headers: headers}) do
     case Jason.decode(data) do
+      {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "error" => %{"code" => -32_020} = error}}
+      when status == 400 ->
+        {:error, {:http_header_mismatch, error}}
+
       {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "error" => error}} when is_map(error) ->
         {:error, {:rpc, error}}
 
