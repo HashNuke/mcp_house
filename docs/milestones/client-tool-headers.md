@@ -25,3 +25,16 @@ JSON argument. [Python SDK header parameters](https://py.sdk.modelcontextprotoco
    and `mix test --include python`.
 
 Review each checkpoint with Astra at xhigh before committing it.
+
+## Verification
+
+- ExUnit covers nested property paths, invalid annotation locations and types,
+  duplicate names, omitted null values, base64 wrapping, and the safe integer
+  range. The public listing keeps the server's cursor and omits invalid tools.
+- Recovery tests cover repeated cursors, unchanged headers, and a second
+  mismatch. Both attempts use the same encoded JSON arguments.
+- The Python SDK `v2.3.0` server accepts the annotated call in JSON and SSE
+  modes. The fixture records the `Mcp-Param-*` headers and JSON arguments.
+  It confirms the initial mismatch for a call by name and its corrected retry on
+  `2026-07-28`, and confirms the tool works on `2025-11-25` without custom
+  headers. [Reference verification command](client.md#run-the-interoperability-suite)

@@ -44,3 +44,21 @@ The client defaults to automatic negotiation. To start directly with the
 `Client.close(client)` to release a server-assigned session. If a session
 expires, the client returns `{:error, :session_expired}`. Call `connect/2`
 again to open a new session.
+
+### Tools with HTTP header parameters
+
+For a tool that declares `x-mcp-header` on an argument, pass its definition
+from `list_tools/2` as the second argument to `call_tool/4`. McpHouse mirrors
+the annotated values into `Mcp-Param-*` headers on `2026-07-28`.
+
+```elixir
+with {:ok, %{"tools" => tools}} <- Client.list_tools(client),
+     %{} = tool <- Enum.find(tools, &(&1["name"] == "routed_echo")) do
+  Client.call_tool(client, tool, %{"region" => "west", "limit" => 12, "enabled" => true})
+end
+```
+
+Calls by name still work. If the server rejects a modern call with a header
+mismatch, McpHouse refreshes the tool definition and retries once when the
+headers change. See the [tool header milestone](docs/milestones/client-tool-headers.md)
+for the interoperability checks.

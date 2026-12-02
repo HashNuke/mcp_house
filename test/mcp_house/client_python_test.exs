@@ -39,11 +39,65 @@ defmodule McpHouse.ClientPythonTest do
       assert %{"echo_content_type" => ^expected_type} = read_peer_message(port)
 
       assert {:ok, %{"isError" => true}} = Client.call_tool(client, "fail", %{})
+      assert_annotated_tool(client, tools, port, expected_type)
       assert :ok = Client.close(client)
 
       if client.session_id do
         assert {:error, :session_expired} = Client.list_tools(client)
       end
+    end
+  end
+
+  defp assert_annotated_tool(client, tools, port, expected_type) do
+    tool = Enum.find(tools, &(&1["name"] == "routed_echo"))
+    region = " 東京 "
+    arguments = %{"region" => region, "limit" => 12, "enabled" => false}
+
+    expected_headers =
+      if client.protocol_version == "2026-07-28" do
+        %{
+          "mcp-param-region" => "=?base64?" <> Base.encode64(region) <> "?=",
+          "mcp-param-limit" => "12",
+          "mcp-param-enabled" => "false"
+        }
+      else
+        %{}
+      end
+
+    assert {:ok, %{"content" => [%{"type" => "text", "text" => ^region}]}} =
+             Client.call_tool(client, tool, arguments, progress_token: "routed")
+
+    assert %{
+             "routed_echo" => %{
+               "status" => 200,
+               "content_type" => ^expected_type,
+               "arguments" => ^arguments,
+               "headers" => ^expected_headers
+             }
+           } = read_peer_message(port)
+
+    if client.protocol_version == "2026-07-28" do
+      assert {:ok, %{"content" => [%{"type" => "text", "text" => ^region}]}} =
+               Client.call_tool(client, "routed_echo", arguments, progress_token: "routed")
+
+      assert %{
+               "routed_echo" => %{
+                 "status" => 400,
+                 "arguments" => ^arguments,
+                 "headers" => headers
+               }
+             } = read_peer_message(port)
+
+      assert headers == %{}
+
+      assert %{
+               "routed_echo" => %{
+                 "status" => 200,
+                 "content_type" => ^expected_type,
+                 "arguments" => ^arguments,
+                 "headers" => ^expected_headers
+               }
+             } = read_peer_message(port)
     end
   end
 

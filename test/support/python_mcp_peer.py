@@ -6,11 +6,13 @@ import logging
 import socket
 import sys
 from importlib.metadata import version
+from typing import Annotated
 
 import uvicorn
 from mcp import Client
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 REVISION = "2026-07-28"
 mcp = MCPServer("McpHouse reference peer")
@@ -21,6 +23,18 @@ async def echo(text: str, ctx: Context) -> str:
     """Echo the input text."""
     await ctx.report_progress(1, 2)
     return text
+
+
+@mcp.tool()
+async def routed_echo(
+    region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})],
+    limit: Annotated[int, Field(json_schema_extra={"x-mcp-header": "Limit"})],
+    enabled: Annotated[bool, Field(json_schema_extra={"x-mcp-header": "Enabled"})],
+    ctx: Context,
+) -> str:
+    """Echo a region after the transport validates the annotated headers."""
+    await ctx.report_progress(1, 2)
+    return region
 
 
 @mcp.tool()
@@ -59,6 +73,18 @@ async def main(mode: str, revision: str) -> None:
                 content_type = dict(message["headers"]).get(b"content-type", b"").decode()
                 if not capture_reference and request.get("params", {}).get("name") == "echo":
                     print(json.dumps({"echo_content_type": content_type}), flush=True)
+                if not capture_reference and request.get("params", {}).get("name") == "routed_echo":
+                    print(json.dumps({
+                        "routed_echo": {
+                            "status": message["status"],
+                            "content_type": content_type,
+                            "arguments": request["params"]["arguments"],
+                            "headers": {
+                                key.decode(): value.decode() for key, value in scope["headers"]
+                                if key.startswith(b"mcp-param-")
+                            },
+                        }
+                    }), flush=True)
                 recorded.update({
                     "request": request,
                     "headers": dict(
