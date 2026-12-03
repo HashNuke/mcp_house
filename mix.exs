@@ -29,6 +29,7 @@ defmodule McpHouse.MixProject do
     [
       {:plug, "~> 1.16"},
       {:jason, "~> 1.4"},
+      {:jsv, "~> 0.28.2"},
       {:mint, "~> 1.7"},
       {:erlexec, "~> 2.4", optional: true, runtime: false},
       {:bandit, "~> 1.0", only: :test},

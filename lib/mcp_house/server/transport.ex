@@ -1,0 +1,139 @@
+defmodule McpHouse.Server.Transport do
+  @moduledoc false
+  import Plug.Conn
+  alias McpHouse.Client.ToolHeaders
+  alias Plug.Conn.Utils
+  @revision "2026-07-28"
+  @version_key "io.modelcontextprotocol/protocolVersion"
+  @caps_key "io.modelcontextprotocol/clientCapabilities"
+
+  def read(conn, origins) do
+    cond do
+      not permitted_origin?(get_req_header(conn, "origin"), origins) -> reject(conn, 403)
+      conn.method != "POST" -> reject(put_resp_header(conn, "allow", "POST"), 405)
+      not json_type?(get_req_header(conn, "content-type")) -> reject(conn, 415)
+      not accepts_json?(get_req_header(conn, "accept")) -> reject(conn, 406)
+      true -> read_json(conn)
+    end
+  end
+
+  defp permitted_origin?([], _), do: true
+  defp permitted_origin?([origin], allowed), do: origin in allowed
+  defp permitted_origin?(_, _), do: false
+  defp reject(conn, status), do: {:sent, send_resp(conn, status, "")}
+  defp json_type?([type]), do: match?({:ok, "application", "json", _}, Utils.media_type(type))
+  defp json_type?(_), do: false
+
+  defp accepts_json?([]), do: true
+
+  defp accepts_json?(headers) do
+    headers
+    |> Enum.flat_map(&Utils.list/1)
+    |> Enum.map(&json_quality/1)
+    |> Enum.max(fn -> {0, 0} end)
+    |> elem(1)
+    |> Kernel.>(0)
+  end
+
+  defp json_quality(range) do
+    case Utils.media_type(range) do
+      {:ok, "application", "json", p} -> {3, quality(p)}
+      {:ok, "application", "*", p} -> {2, quality(p)}
+      {:ok, "*", "*", p} -> {1, quality(p)}
+      _ -> {0, 0}
+    end
+  end
+
+  defp quality(params) do
+    case Float.parse(Map.get(params, "q", "1")) do
+      {q, ""} when q >= 0 and q <= 1 -> q
+      _ -> 0
+    end
+  end
+
+  defp read_json(%{body_params: %Plug.Conn.Unfetched{}} = conn) do
+    case read_body(conn, length: 1_048_576) do
+      {:ok, raw, conn} ->
+        case Jason.decode(raw) do
+          {:ok, body} -> {:ok, conn, body}
+          _ -> {:error, nil, 400, -32_700, "Parse error"}
+        end
+
+      {:more, _, conn} ->
+        reject(conn, 413)
+
+      {:error, _} ->
+        reject(conn, 400)
+    end
+  end
+
+  defp read_json(conn), do: {:ok, conn, conn.body_params}
+
+  def request(conn, %{"jsonrpc" => "2.0", "method" => method} = body)
+      when is_binary(method) and not is_map_key(body, "result") and not is_map_key(body, "error") do
+    case Map.fetch(body, "id") do
+      {:ok, id} when is_integer(id) or is_binary(id) ->
+        route(conn, id, method, Map.get(body, "params"))
+
+      :error ->
+        notification(conn)
+
+      _ ->
+        invalid()
+    end
+  end
+
+  def request(_, _), do: invalid()
+
+  defp invalid,
+    do:
+      {:error, nil, 400, -32_600, "Body must be a single JSON-RPC request or notification object"}
+
+  defp notification(conn) do
+    case get_req_header(conn, "mcp-protocol-version") do
+      [@revision] -> reject(conn, 202)
+      [version] -> {:version, nil, version}
+      _ -> {:error, nil, 400, -32_020, "Invalid protocol version header"}
+    end
+  end
+
+  defp route(
+         conn,
+         id,
+         method,
+         %{"_meta" => %{@version_key => version, @caps_key => caps}} = params
+       )
+       when is_map(caps) do
+    cond do
+      get_req_header(conn, "mcp-protocol-version") != [version] or
+        get_req_header(conn, "mcp-method") != [method] or not name_matches?(conn, method, params) ->
+        {:error, id, 400, -32_020, "Routing headers do not match request"}
+
+      version != @revision ->
+        {:version, id, version}
+
+      true ->
+        {:ok, id, method, params}
+    end
+  end
+
+  defp route(_, id, _, _),
+    do: {:error, id, 400, -32_602, "Request requires #{@version_key} and #{@caps_key}"}
+
+  defp name_matches?(conn, "tools/call", %{"name" => name}) when is_binary(name),
+    do: get_req_header(conn, "mcp-name") == [ToolHeaders.encode_value(name)]
+
+  defp name_matches?(_, _, _), do: true
+
+  def tool_headers(conn, schema, args) do
+    actual =
+      Enum.filter(conn.req_headers, fn {name, _} -> String.starts_with?(name, "mcp-param-") end)
+
+    with {:ok, expected} <- ToolHeaders.for_arguments(schema, Jason.encode!(args)),
+         true <- Enum.sort(expected) == Enum.sort(actual) do
+      :ok
+    else
+      _ -> {:error, 400, -32_020, "Tool argument headers do not match request"}
+    end
+  end
+end
