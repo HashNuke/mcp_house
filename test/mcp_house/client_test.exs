@@ -139,8 +139,8 @@ defmodule McpHouse.ClientTest do
           end
       end)
 
-    assert {:ok, client} = Client.connect(url, timeout: 100)
-    assert {:error, :timeout} = Client.call_tool(client, "slow", %{})
+    assert {:ok, client} = Client.connect(url)
+    assert {:error, :timeout} = Client.call_tool(client, "slow", %{}, timeout: 200)
     assert_received :called
     refute_receive :called, 100
   end

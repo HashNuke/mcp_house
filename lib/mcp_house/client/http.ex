@@ -30,6 +30,7 @@ defmodule McpHouse.Client.HTTP do
       admit: Keyword.get(opts, :admit),
       request_context: Keyword.get(opts, :request_context, %{}),
       submission: Keyword.get(opts, :submission),
+      wire_attempt: Keyword.get(opts, :wire_attempt),
       capture_initialize: Keyword.get(opts, :capture_initialize, false),
       initialize_session: nil,
       dispatched: Keyword.get(opts, :on_dispatched),
@@ -177,7 +178,7 @@ defmodule McpHouse.Client.HTTP do
   end
 
   defp send_wire_request(conn, endpoint, method, headers, body, response, deadline, state) do
-    if state.submission && method == "POST", do: :atomics.put(state.submission, 1, 1)
+    mark_write_attempt(state, method, response)
 
     case HTTP.request(conn, method, path(endpoint), headers, body) do
       {:ok, conn, ref} ->
@@ -188,6 +189,13 @@ defmodule McpHouse.Client.HTTP do
         transport_error(error)
     end
   end
+
+  defp mark_write_attempt(state, "POST", id) when is_integer(id) do
+    if state.submission, do: :atomics.put(state.submission, 1, 1)
+    if state.wire_attempt, do: :atomics.put(state.wire_attempt, 1, id)
+  end
+
+  defp mark_write_attempt(_state, _method, _id), do: :ok
 
   defp admit_request(%{admit: nil}, _deadline), do: :ok
   defp admit_request(%{request_context: %{purpose: :cleanup}}, _deadline), do: :ok
@@ -329,6 +337,13 @@ defmodule McpHouse.Client.HTTP do
 
   defp handle_event({:headers, ref, headers}, ref, :document, state),
     do: response_mode(headers, :document, state)
+
+  defp handle_event({:headers, ref, _headers}, ref, id, %{
+         status: 404,
+         request_context: %{session_id: session}
+       })
+       when is_integer(id) and is_binary(session),
+       do: {:error, {:http, 404}}
 
   defp handle_event({:headers, ref, headers}, ref, _id, %{mode: nil} = state) do
     state = track_initialize_session(state, headers)
@@ -562,6 +577,10 @@ defmodule McpHouse.Client.HTTP do
       _ when status not in 200..299 ->
         {:error, {:http, status}}
 
+      {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "result" => _, "method" => _}}
+      when not is_nil(submission) ->
+        {:error, :invalid_response}
+
       {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "result" => result}} when is_map(result) ->
         {:ok, result, put_initialize_session(headers, state)}
 
@@ -582,14 +601,20 @@ defmodule McpHouse.Client.HTTP do
          status,
          _submission
        )
-       when is_integer(code) and is_binary(detail) and not is_map_key(message, "result"),
-       do: rpc_error(error, status)
+       when is_integer(code) and is_binary(detail) and not is_map_key(message, "result") and
+              not is_map_key(message, "method"),
+       do: correlated_rpc_error(error, status)
 
   defp decode_rpc_error(_message, _error, _status, _submission),
     do: {:error, :invalid_response}
 
   defp rpc_error(%{"code" => -32_020} = error, 400), do: {:error, {:http_header_mismatch, error}}
   defp rpc_error(error, _status), do: {:error, {:rpc, error}}
+
+  defp correlated_rpc_error(%{"code" => -32_020} = error, 400),
+    do: {:error, {:http_header_mismatch, error}}
+
+  defp correlated_rpc_error(error, _status), do: {:error, {:correlated_rpc, error}}
 
   defp decode_server_message(message) do
     case Map.fetch(message, "id") do

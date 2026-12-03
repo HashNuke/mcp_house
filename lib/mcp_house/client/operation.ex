@@ -6,12 +6,12 @@ defmodule McpHouse.Client.Operation do
   use GenServer
 
   @opaque t :: %__MODULE__{server: pid()}
-  defstruct [:server]
+  defstruct [:server, :format_result]
 
   @doc false
-  def start(run, on_cancel, order \\ :async) do
+  def start(run, on_cancel, order \\ :async, format_result \\ nil) do
     {:ok, server} = GenServer.start(__MODULE__, {self(), run, on_cancel, order})
-    %__MODULE__{server: server}
+    %__MODULE__{server: server, format_result: format_result}
   end
 
   @doc false
@@ -21,8 +21,9 @@ defmodule McpHouse.Client.Operation do
   end
 
   @doc "Collects the operation's terminal result. A wait timeout leaves it running."
-  def await(%__MODULE__{server: server}, timeout \\ 5_000) do
-    GenServer.call(server, {:await, timeout}, :infinity)
+  def await(%__MODULE__{server: server, format_result: format}, timeout \\ 5_000) do
+    result = GenServer.call(server, {:await, timeout}, :infinity)
+    if format, do: format.(result), else: result
   catch
     :exit, {:noproc, _call} -> {:error, :operation_closed}
     :exit, {:normal, _call} -> {:error, :operation_closed}
@@ -246,7 +247,7 @@ defmodule McpHouse.Client.Operation do
     receive do
       {:operation_dispatched, id} -> {notify_cancelled(%{state | wire_id: id}), terminal}
     after
-      0 -> {:ok, terminal}
+      0 -> {cancel_unconfirmed(state, terminal), terminal}
     end
   end
 
@@ -254,6 +255,12 @@ defmodule McpHouse.Client.Operation do
     outcome = notify_cancelled(state)
     {outcome, stop_worker(state.task)}
   end
+
+  defp cancel_unconfirmed(%{cancel: cancel} = state, {:error, :cancelled})
+       when is_function(cancel, 1),
+       do: notify_cancelled(state)
+
+  defp cancel_unconfirmed(_state, _terminal), do: :ok
 
   defp notify_cancelled(state) do
     if is_function(state.cancel, 1), do: state.cancel.(state.wire_id), else: state.cancel.()
