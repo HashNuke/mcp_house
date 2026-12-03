@@ -9,6 +9,7 @@ defmodule McpHouse.Client do
   require Logger
 
   alias McpHouse.Client.HTTP
+  alias McpHouse.Client.Stdio
   alias McpHouse.Client.ToolHeaders
 
   @revision "2026-07-28"
@@ -40,15 +41,45 @@ defmodule McpHouse.Client do
   """
   def connect(url, opts \\ []) when is_binary(url) do
     with {:ok, endpoint} <- parse_endpoint(url) do
-      client = %__MODULE__{
-        endpoint: endpoint,
-        timeout: Keyword.get(opts, :timeout, 30_000),
-        client_info:
-          Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"})
-      }
-
-      connect_revision(client, Keyword.get(opts, :protocol_version, :auto))
+      connect_revision(new_client(endpoint, opts), Keyword.get(opts, :protocol_version, :auto))
     end
+  end
+
+  @doc """
+  Launches an MCP server over stdio. The calling process owns its lifetime.
+
+  Pass an executable path or an executable name on PATH, plus its arguments
+  as a list of strings. See connect/2 for protocol and timeout options.
+  """
+  def connect_stdio(executable, arguments \\ [], opts \\ [])
+      when is_binary(executable) and is_list(arguments) do
+    case System.find_executable(executable) do
+      nil -> {:error, :stdio_executable_not_found}
+      path -> start_stdio(path, arguments, opts)
+    end
+  end
+
+  defp start_stdio(path, arguments, opts) do
+    with {:ok, transport} <- Stdio.start(path, arguments) do
+      client = new_client({:stdio, transport}, opts)
+
+      case connect_revision(client, Keyword.get(opts, :protocol_version, :auto)) do
+        {:ok, _client} = result ->
+          result
+
+        error ->
+          Stdio.close(transport)
+          error
+      end
+    end
+  end
+
+  defp new_client(endpoint, opts) do
+    %__MODULE__{
+      endpoint: endpoint,
+      timeout: Keyword.get(opts, :timeout, 30_000),
+      client_info: Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"})
+    }
   end
 
   @doc """
@@ -146,7 +177,7 @@ defmodule McpHouse.Client do
     {name, schema} = tool_definition(tool)
     meta = progress_meta(opts)
 
-    if client.protocol_version == @revision do
+    if client.protocol_version == @revision and is_struct(client.endpoint, URI) do
       call_modern_tool(client, name, schema, arguments, meta)
     else
       send_tool_call(client, name, arguments, [], meta)
@@ -252,6 +283,7 @@ defmodule McpHouse.Client do
   Terminates a server-assigned HTTP session. Returns `:ok` for stateless
   clients or when the server does not allow explicit termination.
   """
+  def close(%__MODULE__{endpoint: {:stdio, transport}}), do: Stdio.close(transport)
   def close(%__MODULE__{session_id: nil}), do: :ok
 
   def close(%__MODULE__{} = client) do
@@ -407,11 +439,17 @@ defmodule McpHouse.Client do
     envelope = if response == :notification, do: envelope, else: Map.put(envelope, "id", response)
 
     with {:ok, body} <- Jason.encode(envelope) do
-      result = HTTP.exchange(client.endpoint, "POST", headers, body, response, client.timeout)
+      result = exchange(client, headers, body, response)
 
       if method == "tools/call" and client.protocol_version == @revision,
         do: result,
         else: rpc_error(result)
     end
   end
+
+  defp exchange(%{endpoint: {:stdio, transport}} = client, _headers, body, response),
+    do: Stdio.exchange(transport, body, response, client.timeout)
+
+  defp exchange(client, headers, body, response),
+    do: HTTP.exchange(client.endpoint, "POST", headers, body, response, client.timeout)
 end
