@@ -4,13 +4,20 @@
 [![Elixir 1.17+](https://img.shields.io/badge/Elixir-1.17%2B-4B275F.svg)](https://github.com/HashNuke/mcp_house/blob/main/mix.exs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/HashNuke/mcp_house/blob/main/LICENSE)
 
-Expose tools from your Phoenix or Plug app through the [Model Context Protocol](https://modelcontextprotocol.io),
-or call tools on other MCP servers from Elixir.
+Turn functions in your Elixir app into tools that AI clients can call through the Model Context Protocol (MCP). McpHouse also gives your app a client for other MCP servers.
 
-- [Serve tools](#serve-an-mcp-tool) from an existing router. Handlers receive validated arguments and the Plug connection, so they can use the identity your app has already authenticated.
-- [Call tools](#call-an-mcp-tool) over Streamable HTTP or [start a local server over stdio](#optional-stdio-transport). The client can also [read resources, fetch prompts, and request completions](#resources-prompts-and-completions).
+- **Serve tools from your existing router.** Mount one Plug in Phoenix or Plug.Router. Each handler receives validated arguments and the authenticated connection. [Serve a tool](#serve-an-mcp-tool)
+- **Use remote and local tools.** Connect to a server over HTTP or launch a local process over stdio. The same client can read resources, fetch prompts, and request completions. [Call a tool](#call-an-mcp-tool)
+- **Keep session storage in your application.** Start stateless, use the built-in memory store, or supply your own adapter to share sessions across nodes. [Configure sessions](#handshake-era-clients-and-session-storage)
+- **Bound tool execution.** Set a deadline per mount or tool and track outcomes with telemetry. Request logging is opt-in. [Configure deadlines and telemetry](#handler-deadlines-and-telemetry)
 
-The Streamable HTTP server accepts `2026-07-28` requests and both `2025-11-25` and `2025-06-18` handshakes by default. The client supports `2026-07-28` and `2025-11-25`.
+## MCP protocol support
+
+The HTTP server defaults to the stateless revision. Set `:protocol_versions` on a mount to enable handshake clients.
+
+- ✅ **`2026-07-28`** — server and client · stateless requests
+- ✅ **`2025-11-25`** — server and client · initialize handshake
+- ✅ **`2025-06-18`** — server only · initialize handshake
 
 ## Installation
 
@@ -24,9 +31,7 @@ end
 
 ## Serve an MCP tool
 
-`McpHouse.Server` serves stateless Streamable HTTP requests using MCP revision
-`2026-07-28`. The host supplies the listener and mounts the Plug at its chosen
-path. Define the tool once for either router.
+Define a tool with an input schema and a handler, then mount it at the path your app chooses.
 
 ~~~elixir
 defmodule MyApp.MCP do
@@ -73,30 +78,47 @@ scope "/" do
 end
 ~~~
 
-Authenticate the request in the host pipeline before forwarding. Handlers
-receive the connection with its assigns and the schema-validated arguments.
-Set `:tool_visible?` to a two-argument function of tool name and connection
-to filter both listings and direct calls for the authenticated actor. Put
-resource-specific authorization in the handler. Tool registrations can
-include an `:annotations` map with hints such as `"readOnlyHint"`.
-Return `{:ok, value}` or `{:error, user_facing_value}`, using UTF-8 text or
-a JSON object. An object appears as both `structuredContent` and JSON text.
-Browser callers require an exact origin in the Plug's `:allowed_origins` list.
-With `Plug.Parsers` upstream, configure the request body limit on that parser.
-The server caps bodies it reads directly at 1 MiB.
+- **Access control.** Authenticate in the host pipeline before forwarding. Use `:tool_visible?` with the tool name and connection to filter both listings and direct calls. Check resource-specific permissions in the handler.
+- **Tool results.** Return `{:ok, value}` or `{:error, user_facing_value}` with UTF-8 text or a JSON object. Clients receive objects as both `structuredContent` and JSON text. Add hints such as `"readOnlyHint"` in the tool’s `:annotations` map.
+- **HTTP limits.** Add each allowed browser origin to `:allowed_origins`. The server caps bodies it reads at 1 MiB. If `Plug.Parsers` reads the body first, set the limit there.
 
-From a clean checkout with Git, Elixir, Hex, Erlang and uv installed, run
-`scripts/verify-server`. It installs the locked dependencies, starts ephemeral
-loopback listeners, runs the v2.3.0 Python client and upstream JSON transport
-tests against the mounted Plug, and shuts down the listeners.
+## Call an MCP tool
+
+Use the client from an Elixir application or a Phoenix context. Give it the
+server's MCP endpoint and pass tool arguments as a map.
+
+```elixir
+alias McpHouse.Client
+
+with {:ok, client} <- Client.connect("http://127.0.0.1:8000/mcp"),
+     {:ok, %{"tools" => tools}} <- Client.list_tools(client),
+     {:ok, result} <- Client.call_tool(client, "echo", %{"text" => "hello"}) do
+  {:ok, tools, result}
+end
+```
+
+The client accepts JSON and SSE replies over Streamable HTTP. A tool execution
+error is reported in the result's `"isError"` field. A JSON-RPC error returns
+`{:error, {:rpc, error}}`. See the
+[client milestone](https://github.com/HashNuke/mcp_house/blob/main/docs/milestones/client.md)
+for the Python interoperability suite.
+
+The client defaults to automatic negotiation. To start directly with the
+2025-11-25 handshake, use
+`Client.connect(url, protocol_version: "2025-11-25")`. When finished, call
+`Client.close(client)` to release a server-assigned session. If a session
+expires, the client returns `{:error, :session_expired}`. Call `connect/2`
+again to open a new session.
+
+## Server configuration
 
 ### Handshake-era clients and session storage
 
 All three revisions work without session storage. During `initialize`, the
 server accepts an enabled handshake revision or offers the first enabled
-handshake revision (by default, `2025-11-25`).
+handshake revision in the configured list.
 
-Set `:protocol_versions` to restrict a mount. For example, use
+Set `:protocol_versions` to choose which revisions a mount accepts. For example, use
 `protocol_versions: ["2026-07-28"]` if an upstream access policy relies on
 the modern `Mcp-Method`, `Mcp-Name`, or `Mcp-Param-*` headers. The 2025
 handshakes carry the method and tool arguments in the JSON body.
@@ -110,6 +132,7 @@ end
 
 # Merge these options into the existing MCP mount options.
 [
+  protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"],
   sessions: [
     namespace: "public-catalog",
     principal: &MyApp.MCPIdentity.principal/1,
@@ -118,27 +141,18 @@ end
 ]
 ~~~
 
-Start `{McpHouse.Server.SessionStore.Memory, name: MyApp.MCPSessions}` in
-your supervision tree. Each handshake session gets a new opaque ID. The
-modern profile stays stateless. Omitting `:sessions` enables the handshake
-without creating sessions. To require a session for every tool call, enable
-only handshake revisions. Authenticate requests upstream for every profile.
+- **Supervision and routing.** Start `{McpHouse.Server.SessionStore.Memory, name: MyApp.MCPSessions}` in your supervision tree. It stores sessions on one BEAM node until restart. Use sticky routing or supply a shared adapter.
+- **Session scope.** Each handshake session gets an opaque ID. Omitting `:sessions` keeps handshakes stateless. To require a session for every tool call, enable only handshake revisions.
+- **Identity.** Authenticate every request upstream. Return a stable, nonempty binary from the principal callback, such as a grant ID or an unambiguous issuer and subject pair. Give each mount its own namespace when sharing a backend.
+- **Expiry.** Idle sessions expire after 30 minutes and all sessions expire after 24 hours by default. Set `:idle_timeout` and `:max_lifetime` in milliseconds to change either limit. The memory store checks expiry on access and sweeps every 60 seconds.
+- **Follow-up requests and DELETE.** Send the negotiated revision and session ID with both. A successful DELETE returns 204. Work admitted before deletion or expiry may finish.
 
-The principal function reads a canonical nonempty binary identity from the
-authenticated connection. Use a stable grant ID or encode an issuer and
-subject unambiguously. Missing identities receive HTTP 401. Give separate
-mounts distinct namespaces when sharing a backend. Subsequent requests and
-DELETE must supply the negotiated version and session ID. An inaccessible or
-expired session receives 404, a version mismatch receives 400, and a store or
-identity-provider outage receives 503. Successful DELETE returns 204.
-Already admitted work may finish after expiry or deletion.
-
-The local store lives on one BEAM node and forgets sessions on restart.
-Use sticky routing for that deployment, or configure a shared adapter. The
-default idle timeout is 30 minutes and maximum lifetime is 24 hours. Override
-them with `:idle_timeout` and `:max_lifetime` in the session options, both
-in milliseconds. The local store reclaims expired records every 60 seconds
-and checks expiry on access.
+| HTTP status | Session outcome |
+| --- | --- |
+| 400 | The session owner supplied a different revision. |
+| 401 | The principal callback found no authenticated identity. |
+| 404 | The session is inaccessible or expired. |
+| 503 | The store or identity provider is unavailable. |
 
 **App-owned adapters.** Set `store: {MyApp.MCPSessionStore, MyApp.Repo}`.
 Implement the `McpHouse.Server.SessionStore` behaviour in your module. The
@@ -205,35 +219,7 @@ before a response completes have no completion log. The host controls
 formatting, filtering and destinations. Use the telemetry events above for
 per-operation measurements.
 
-## Call an MCP tool
-
-Use the client from an Elixir application or a Phoenix context. Give it the
-server's MCP endpoint and pass tool arguments as a map.
-
-```elixir
-alias McpHouse.Client
-
-with {:ok, client} <- Client.connect("http://127.0.0.1:8000/mcp"),
-     {:ok, %{"tools" => tools}} <- Client.list_tools(client),
-     {:ok, result} <- Client.call_tool(client, "echo", %{"text" => "hello"}) do
-  {:ok, tools, result}
-end
-```
-
-The client accepts JSON and SSE replies over Streamable HTTP. A tool execution
-error is reported in the result's `"isError"` field. A JSON-RPC error returns
-`{:error, {:rpc, error}}`. See the
-[client milestone](https://github.com/HashNuke/mcp_house/blob/main/docs/milestones/client.md)
-for the Python interoperability suite.
-
-The client defaults to automatic negotiation. To start directly with the
-2025-11-25 handshake, use
-`Client.connect(url, protocol_version: "2025-11-25")`. When finished, call
-`Client.close(client)` to release a server-assigned session. If a session
-expires, the client returns `{:error, :session_expired}`. Call `connect/2`
-again to open a new session.
-
-### Tools with HTTP header parameters
+## Tools with HTTP header parameters
 
 For a tool that declares `x-mcp-header` on an argument, pass its definition
 from `list_tools/2` as the second argument to `call_tool/4`. McpHouse mirrors
@@ -363,6 +349,8 @@ locked Mix dependencies and prepare the Python SDK used by the interoperability
 tests. Run `mix lint` and `mix test` for the default checks. To include the
 Python interoperability and server contract tests, run
 `mix test --include python --include python_server_contract`.
+
+Run `scripts/verify-server` to exercise the mounted Plug against the pinned Python client and upstream JSON transport tests using ephemeral loopback listeners.
 
 Run `bin/bump-version patch`, `minor`, or `major` to update the package version
 in `mix.exs`. Review and commit the change, then run `bin/release` to create
