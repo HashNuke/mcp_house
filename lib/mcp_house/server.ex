@@ -1,8 +1,10 @@
 defmodule McpHouse.Server do
   @moduledoc """
-  A Plug that serves MCP tools over stateless Streamable HTTP using revision
-  `2026-07-28`. It handles discovery, tool listing, and tool calls through
-  HTTP POST with JSON responses.
+  A Plug serving MCP tools over Streamable HTTP. The default stateless
+  revision is `2026-07-28`. Enable `:protocol_versions` for the
+  `2025-11-25` and `2025-06-18` handshake profiles. Set `:sessions` to
+  bind handshake sessions to authenticated principals through a
+  `McpHouse.Server.SessionStore` implementation.
 
   Forward the MCP path to this module with the tool options described in
   `init/1`. The host supplies the HTTP listener and authenticates requests
@@ -53,6 +55,13 @@ defmodule McpHouse.Server do
 
   @doc """
   Compiles the tool registry and input schemas from the router options.
+
+  `:protocol_versions` is an ordered list of revision strings. For stateful
+  handshakes, `:sessions` accepts a `:store` tuple `{module, ref}`, binary
+  `:namespace`, a `:principal` function of one connection, and optional
+  `:idle_timeout` and `:max_lifetime` durations in milliseconds. Use a stable
+  nonempty binary principal. `:handler_timeout` defaults to `:infinity`;
+  a positive millisecond value bounds dispatch, with a per-tool override.
 
   Supply `:name`, `:version`, and an ordered `:tools` list. Each tool is a
   map with `:name`, `:description`, a string-keyed JSON `:input_schema`
@@ -126,7 +135,7 @@ defmodule McpHouse.Server do
   @doc """
   Handles an MCP request and returns the connection with its response sent.
 
-  JSON-RPC requests require an `application/json` body and an Accept header
+  Modern JSON-RPC requests require an `application/json` body and an Accept header
   allowing JSON. The `Mcp-Protocol-Version` and `Mcp-Method` headers must
   match the request. Tool calls also carry `Mcp-Name` and any parameter
   headers required by the tool schema. When the Plug reads the body directly

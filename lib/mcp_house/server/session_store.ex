@@ -2,7 +2,8 @@ defmodule McpHouse.Server.SessionStore do
   @moduledoc """
   Provisional atomic session adapter for a host-mounted MCP endpoint.
 
-  A store generates a fresh opaque ID on open. Each operation is atomic with
+  Generate each ID from at least 128 cryptographically random bits, encoded
+  as visible ASCII (for example unpadded base64url). Each operation is atomic with
   respect to other operations on the same session. Check the namespace and
   principal before reporting a revision mismatch. Expired, closed, foreign
   and unknown sessions all return `{:error, :not_found}`. An outage returns

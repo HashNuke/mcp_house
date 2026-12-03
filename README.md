@@ -87,6 +87,106 @@ From a clean checkout with Git, Elixir, Hex, Erlang and uv installed, run
 loopback listeners, runs the v2.3.0 Python client and upstream JSON transport
 tests against the mounted Plug, and shuts down the listeners.
 
+### Handshake-era clients and session storage
+
+The default endpoint serves stateless `2026-07-28` requests. Add
+`:protocol_versions` to accept the 2025 handshake. During `initialize`,
+the server accepts a supported offer or replies with the first enabled
+handshake revision. The following options enable both profiles.
+
+~~~elixir
+defmodule MyApp.MCPIdentity do
+  def principal(conn), do: conn.assigns[:authenticated_client_id]
+end
+
+# Merge these options into the existing MCP mount options.
+[
+  protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"],
+  sessions: [
+    namespace: "public-catalog",
+    principal: &MyApp.MCPIdentity.principal/1,
+    store: {McpHouse.Server.SessionStore.Memory, MyApp.MCPSessions}
+  ]
+]
+~~~
+
+Start `{McpHouse.Server.SessionStore.Memory, name: MyApp.MCPSessions}` in
+your supervision tree. Each handshake session gets a new opaque ID. The
+modern profile stays stateless. Omitting `:sessions` enables the handshake
+without creating sessions. To require a session for every tool call, enable
+only handshake revisions. Authenticate requests upstream for every profile.
+
+The principal function reads a canonical nonempty binary identity from the
+authenticated connection. Use a stable grant ID or encode an issuer and
+subject unambiguously. Missing identities receive HTTP 401. Give separate
+mounts distinct namespaces when sharing a backend. Subsequent requests and
+DELETE must supply the negotiated version and session ID. An inaccessible or
+expired session receives 404, a version mismatch receives 400, and a store or
+identity-provider outage receives 503. Successful DELETE returns 204.
+Already admitted work may finish after expiry or deletion.
+
+The local store lives on one BEAM node and forgets sessions on restart.
+Use sticky routing for that deployment, or configure a shared adapter. The
+default idle timeout is 30 minutes and maximum lifetime is 24 hours. Override
+them with `:idle_timeout` and `:max_lifetime` in the session options, both
+in milliseconds. The local store reclaims expired records every 60 seconds
+and checks expiry on access.
+
+**App-owned adapters.** Set `store: {MyApp.MCPSessionStore, MyApp.Repo}`.
+Implement the `McpHouse.Server.SessionStore` behaviour in your module. The
+first argument to every callback is the supplied repo or backend reference.
+
+~~~elixir
+defmodule MyApp.MCPSessionStore do
+  @behaviour McpHouse.Server.SessionStore
+
+  # MyApp.SessionQueries supplies the backend-specific atomic operations.
+  @impl true
+  defdelegate open(repo, namespace, principal, revision, idle_ms, lifetime_ms),
+    to: MyApp.SessionQueries
+
+  @impl true
+  defdelegate admit(repo, namespace, session_id, principal, revision, action),
+    to: MyApp.SessionQueries
+
+  @impl true
+  defdelegate close(repo, namespace, session_id, principal, revision),
+    to: MyApp.SessionQueries
+end
+~~~
+
+`open/6` returns `{:ok, id}` for a fresh cryptographically random ID.
+`admit/6` verifies ownership, revision and expiry atomically with the idle
+refresh. Its action is `:request` or `:initialized`. `close/5` checks the
+same conditions atomically with deletion. A closed session cannot be revived
+by a concurrent admission. The adapter reports `:ok` or a tagged error, and
+McpHouse maps that outcome to MCP and HTTP. Use the store's clock for TTLs.
+
+Run the reusable provisional contract in your own ExUnit suite. Load
+`Path.join(:code.priv_dir(:mcp_house), "session_store_contract.exs")` with
+`Code.require_file/1`, then `use McpHouse.Server.SessionStore.Contract`.
+Supply `%{store: {module, ref}, advance: advance_clock_by_ms}` for each case.
+In this repository, `mix test --include python test/mcp_house/server_store_test.exs`
+also checks an independent SQLite adapter across two BEAM nodes using Python 3.
+
+### Handler deadlines and telemetry
+
+Set `handler_timeout: 5_000` on a mount to bound listing, visibility and
+tool execution. A tool map can set its own `:handler_timeout`, including a
+longer duration. The default `:infinity` runs inline. With a finite limit,
+a request-owned worker runs the callbacks, so handlers should use connection
+assigns for caller context. `McpHouse.Server.remaining_time(conn)` returns
+the remaining milliseconds or `:infinity` for downstream calls.
+
+Expiry terminates the worker before replying with JSON-RPC code `-32603`
+and `data.type` equal to `"handler_timeout"`. Terminating the request process
+also stops its worker. Hosts own independently spawned tasks, database
+transactions, and any effects already committed to external services.
+
+Attach telemetry handlers to `[:mcp_house, :server, :session]` for an operation
+count and `[:mcp_house, :server, :execution]` for a duration in native time
+units. Both events carry only `:operation` and `:outcome` metadata.
+
 ## Call an MCP tool
 
 Use the client from an Elixir application or a Phoenix context. Give it the
