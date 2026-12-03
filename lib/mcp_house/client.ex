@@ -9,8 +9,10 @@ defmodule McpHouse.Client do
   require Logger
 
   alias McpHouse.Client.Credentials
+  alias McpHouse.Client.Deadline
   alias McpHouse.Client.Elicitation
   alias McpHouse.Client.HTTP
+  alias McpHouse.Client.Limits
   alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
   alias McpHouse.Client.Subscription
@@ -26,6 +28,8 @@ defmodule McpHouse.Client do
   defstruct [
     :endpoint,
     :timeout,
+    :limits,
+    :deadline,
     :client_info,
     :protocol_version,
     :server_info,
@@ -48,9 +52,16 @@ defmodule McpHouse.Client do
   @doc """
   Discovers the server at an HTTP or HTTPS MCP endpoint.
 
-  Set `:timeout` to a positive number of milliseconds per request (default
+  Set `:timeout` to a positive number of milliseconds per operation (default
   30,000). Set `:client_info` to a map with string keys `"name"` and
   `"version"` to identify the host application.
+
+  Pass a :limits keyword list to tune :setup_timeout, :cleanup_timeout,
+  :stream_idle_timeout, :request_bytes, :response_bytes, :sse_frame_bytes,
+  and :sse_stream_bytes. Setup defaults to the operation timeout, cleanup
+  to at most 5 seconds, and open subscription idle time to 60 seconds. Body
+  limits default to 8 MiB per request, 16 MiB per response, 1 MiB per SSE frame,
+  and 32 MiB across an SSE stream and its resumptions.
 
   The default `:protocol_version` is `:auto`, which probes 2026-07-28 first.
   Pass a revision string to require that revision. Passing `"2025-11-25"`
@@ -58,6 +69,8 @@ defmodule McpHouse.Client do
 
   For a protected HTTP endpoint, pass a token or zero-arity token provider
   as :bearer_token. A provider supplies the current token on each request.
+  When using :limits or :network_policy, the bearer provider and stream
+  callbacks run in worker processes within the active deadline.
   Supply static custom :headers or a unary :request_headers provider returning
   {:ok, headers} or {:error, reason}, where reason is an atom. The client
   validates header names and values and scopes them to the configured endpoint.
@@ -65,7 +78,8 @@ defmodule McpHouse.Client do
   by default). A :cleanup_headers provider separately authorizes retirement
   requests with a complete set of existing headers. Use a saved snapshot in
   this provider so it can retire a session without renewing its credentials.
-  When using scoped headers or admission, retirement requires this grant.
+  When using scoped headers, admission, or a bounded bearer provider,
+  retirement requires this grant.
 
   Pass a :network_policy keyword list to require verified HTTPS and public
   addresses. An optional unary :resolver returns {:ok, addresses} with IPv4
@@ -83,12 +97,21 @@ defmodule McpHouse.Client do
   Set :admit to a function receiving the HTTP request context immediately
   before the write. Return :ok or {:error, reason}, where reason is an atom.
   The context includes the endpoint, HTTP and RPC methods, session ID, and
-  purpose (:operation, :resume, or :cleanup). Header and admission callbacks
+  purpose (:operation, :resume, or :cleanup). The context flags resumed
+  requests with :resuming?. Header and admission callbacks
   run in worker processes. Retirement uses :cleanup_headers for admission.
   """
   def connect(url, opts \\ []) when is_binary(url) do
-    with {:ok, endpoint} <- parse_endpoint(url) do
-      connect_revision(new_client(endpoint, opts), Keyword.get(opts, :protocol_version, :auto))
+    with {:ok, endpoint} <- parse_endpoint(url),
+         {:ok, limits} <-
+           Limits.new(Keyword.get(opts, :limits, []), Keyword.get(opts, :timeout, 30_000)) do
+      client = endpoint |> new_client(opts) |> Map.put(:limits, limits)
+      client = with_deadline(client, Limits.setup_timeout(limits, client.timeout))
+
+      with {:ok, connected} <-
+             connect_revision(client, Keyword.get(opts, :protocol_version, :auto)) do
+        {:ok, %{connected | deadline: nil}}
+      end
     end
   end
 
@@ -145,6 +168,14 @@ defmodule McpHouse.Client do
       admit: Keyword.get(opts, :admit)
     }
   end
+
+  defp with_deadline(%{endpoint: %URI{}} = client, timeout),
+    do: %{client | deadline: Deadline.from_timeout(timeout)}
+
+  defp with_deadline(client, _timeout), do: client
+
+  defp ensure_deadline(%{deadline: nil} = client), do: with_deadline(client, client.timeout)
+  defp ensure_deadline(client), do: client
 
   @doc """
   Lists one page of tools. Pass the previous result's `"nextCursor"` as
@@ -238,9 +269,25 @@ defmodule McpHouse.Client do
   looks up the current definition and retries once if the headers changed.
 
   On HTTP, set :submission_errors to true to classify failures as
-  :not_submitted, :remote_error, or :outcome_unknown.
+  :not_submitted, :remote_error, or :outcome_unknown. Pass :timeout to
+  override the operation timeout for this call.
   """
   def call_tool(%__MODULE__{} = client, tool, arguments, opts \\ []) when is_map(arguments) do
+    with {:ok, client} <- tool_deadline(client, opts) do
+      run_tool_call(client, tool, arguments, opts)
+    end
+  end
+
+  defp tool_deadline(%{endpoint: %URI{}} = client, opts) do
+    case Keyword.get(opts, :timeout, client.timeout) do
+      timeout when is_integer(timeout) and timeout > 0 -> {:ok, with_deadline(client, timeout)}
+      _ -> {:error, :invalid_timeout}
+    end
+  end
+
+  defp tool_deadline(client, _opts), do: {:ok, client}
+
+  defp run_tool_call(client, tool, arguments, opts) do
     {name, schema} = tool_definition(tool)
     {meta, notify} = progress_options(opts)
     submission = new_submission(client, opts)
@@ -298,6 +345,7 @@ defmodule McpHouse.Client do
   def subscribe(%__MODULE__{endpoint: %URI{}} = client, filter, on_event, opts \\ [])
       when is_map(filter) and is_function(on_event, 1) do
     with {:ok, filter} <- Subscription.supported(filter, client.capabilities) do
+      client = with_deadline(client, Limits.setup_timeout(client.limits, client.timeout))
       start_subscription(client, filter, on_event, Keyword.get(opts, :on_ready))
     end
   end
@@ -405,6 +453,8 @@ defmodule McpHouse.Client do
   end
 
   defp unregister_resources(client, uris) do
+    client = cleanup_client(client)
+
     Enum.reduce(uris, :ok, fn uri, previous ->
       case resource_registration(client, "resources/unsubscribe", uri) do
         {:ok, _result} -> previous
@@ -447,6 +497,8 @@ defmodule McpHouse.Client do
   defp notify_cancelled(%{protocol_version: @revision, endpoint: %URI{}}), do: :ok
 
   defp notify_cancelled(client) do
+    client = cleanup_client(client)
+
     method = "notifications/cancelled"
     params = %{"requestId" => client.request_id}
     {params, headers} = request_metadata(client, method, params, [], %{})
@@ -513,9 +565,7 @@ defmodule McpHouse.Client do
   end
 
   defp refresh_tool_call(client, name, json, previous_headers, meta, error) do
-    deadline = System.monotonic_time(:millisecond) + client.timeout
-
-    with {:ok, tool} <- find_tool(client, name, [], MapSet.new(), deadline),
+    with {:ok, tool} <- find_tool(client, name, [], MapSet.new()),
          {:ok, headers} <- ToolHeaders.for_arguments(tool["inputSchema"], json),
          false <- Map.new(headers) == Map.new(previous_headers) do
       %{client | request_id: nil}
@@ -529,14 +579,12 @@ defmodule McpHouse.Client do
   defp rpc_error({:error, {:http_header_mismatch, error}}), do: {:error, {:rpc, error}}
   defp rpc_error(result), do: result
 
-  defp find_tool(client, name, opts, seen, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    with true <- remaining > 0 and MapSet.size(seen) < @max_tool_pages,
+  defp find_tool(client, name, opts, seen) do
+    with true <- Deadline.remaining(client.deadline) > 0 and MapSet.size(seen) < @max_tool_pages,
          {:ok, %{"tools" => tools} = page} when is_list(tools) <-
-           list_tools(%{client | timeout: remaining}, opts) do
+           list_tools(client, opts) do
       case Enum.find(tools, &match?(%{"name" => ^name}, &1)) do
-        nil -> find_tool_on_next_page(client, name, page["nextCursor"], seen, deadline)
+        nil -> find_tool_on_next_page(client, name, page["nextCursor"], seen)
         tool -> {:ok, tool}
       end
     else
@@ -544,15 +592,15 @@ defmodule McpHouse.Client do
     end
   end
 
-  defp find_tool_on_next_page(client, name, cursor, seen, deadline) when is_binary(cursor) do
+  defp find_tool_on_next_page(client, name, cursor, seen) when is_binary(cursor) do
     if MapSet.member?(seen, cursor) do
       :error
     else
-      find_tool(client, name, [cursor: cursor], MapSet.put(seen, cursor), deadline)
+      find_tool(client, name, [cursor: cursor], MapSet.put(seen, cursor))
     end
   end
 
-  defp find_tool_on_next_page(_client, _name, _cursor, _seen, _deadline), do: :error
+  defp find_tool_on_next_page(_client, _name, _cursor, _seen), do: :error
 
   @doc """
   Terminates a server-assigned HTTP session. Returns `:ok` for stateless
@@ -562,8 +610,14 @@ defmodule McpHouse.Client do
   def close(%__MODULE__{session_id: nil}), do: :ok
 
   def close(%__MODULE__{} = client) do
+    client = cleanup_client(client)
     http_exchange(client, "DELETE", session_headers(client), nil, :delete)
   end
+
+  defp cleanup_client(%{limits: nil} = client), do: client
+
+  defp cleanup_client(client),
+    do: with_deadline(client, Limits.cleanup_timeout(client.limits, client.timeout))
 
   defp connect_revision(client, :auto) do
     case connect_revision(client, @revision) do
@@ -669,6 +723,7 @@ defmodule McpHouse.Client do
   defp accept_discovery(_client, _result), do: {:error, :invalid_discovery_response}
 
   defp request(client, method, params, extra_headers, extra_meta) do
+    client = ensure_deadline(client)
     {params, headers} = request_metadata(client, method, params, extra_headers, extra_meta)
 
     case post(client, method, params, headers) do
@@ -705,8 +760,8 @@ defmodule McpHouse.Client do
 
   defp continue_input(client, method, params, headers, result, rounds, delay) do
     with {:ok, continuation, state_only?} <-
-           Elicitation.continuation(result, client.on_elicitation) do
-      if state_only?, do: Process.sleep(delay)
+           invocation(client, fn -> Elicitation.continuation(result, client.on_elicitation) end),
+         :ok <- input_delay(client, state_only?, delay) do
       delay = if state_only?, do: min(delay * 2, 250), else: 50
 
       case post(%{client | request_id: nil}, method, Map.merge(params, continuation), headers) do
@@ -718,6 +773,16 @@ defmodule McpHouse.Client do
       end
     end
   end
+
+  defp invocation(%{credentials: %{bounded: true}, deadline: deadline}, callback)
+       when is_integer(deadline),
+       do: Deadline.run(deadline, callback, {:error, :elicitation_failed})
+
+  defp invocation(_client, callback), do: callback.()
+
+  defp input_delay(_client, false, _delay), do: :ok
+  defp input_delay(%{deadline: nil}, true, delay), do: Process.sleep(delay)
+  defp input_delay(client, true, delay), do: Deadline.sleep(client.deadline, delay)
 
   defp request_metadata(%{protocol_version: @handshake_revision}, _method, params, _headers, meta) do
     params = if map_size(meta) == 0, do: params, else: Map.put(params, "_meta", meta)
@@ -783,34 +848,52 @@ defmodule McpHouse.Client do
   defp exchange(client, rpc_method, headers, body, response),
     do: http_exchange(client, "POST", headers, body, response, rpc_method)
 
-  defp server_request_handler(%{protocol_version: @handshake_revision} = client, purpose) do
-    fn request ->
-      headers = [
-        {"accept", "application/json, text/event-stream"},
-        {"content-type", "application/json"} | session_headers(client)
-      ]
+  defp server_request_handler(%{protocol_version: @handshake_revision} = client),
+    do: &reply_to_server_request(client, &1, &2, &3)
 
-      with {:ok, body} <- Elicitation.encode_legacy_reply(request, client.on_elicitation) do
-        http_exchange(client, "POST", headers, body, :notification, request["method"], purpose)
-      end
+  defp server_request_handler(_client), do: nil
+
+  defp reply_to_server_request(client, request, context, deadline) do
+    client = %{client | deadline: deadline, session_id: context[:session_id] || client.session_id}
+
+    headers = [
+      {"accept", "application/json, text/event-stream"},
+      {"content-type", "application/json"} | session_headers(client)
+    ]
+
+    with {:ok, body} <-
+           invocation(client, fn ->
+             Elicitation.encode_legacy_reply(request, client.on_elicitation)
+           end) do
+      http_exchange(
+        client,
+        "POST",
+        headers,
+        body,
+        :notification,
+        request["method"],
+        context[:purpose]
+      )
     end
   end
 
-  defp server_request_handler(_client, _purpose), do: nil
-
   defp http_exchange(client, method, headers, body, response, rpc_method \\ nil, purpose \\ nil) do
+    client = ensure_deadline(client)
     purpose = purpose || purpose(method, rpc_method)
 
     opts = [
+      deadline: client.deadline,
+      limits: client.limits,
       authorize: fn context, wire, deadline ->
         Credentials.headers(client.credentials, client.bearer_token, context, wire, deadline)
       end,
+      bounded_callbacks: client.credentials.bounded,
       network_policy: client.network_policy,
       admit: client.admit,
       request_context: %{rpc_method: rpc_method, session_id: client.session_id, purpose: purpose},
       submission: if(rpc_method == "tools/call", do: client.submission),
       on_notification: client.on_notification,
-      on_request: server_request_handler(client, purpose),
+      on_request: server_request_handler(client),
       on_dispatched: client.on_dispatched,
       capture_initialize: rpc_method == "initialize",
       resume:

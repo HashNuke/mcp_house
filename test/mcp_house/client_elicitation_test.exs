@@ -34,7 +34,12 @@ defmodule McpHouse.ClientElicitationTest do
         end
       end)
 
-    callback = fn %{"message" => "Continue?"} -> %{"action" => "decline"} end
+    Process.put(:elicitation_action, "decline")
+
+    callback = fn %{"message" => "Continue?"} ->
+      %{"action" => Process.get(:elicitation_action)}
+    end
+
     assert {:ok, client} = Client.connect(url, on_elicitation: callback, input_max_rounds: 2)
 
     assert {:error, :input_round_limit} =

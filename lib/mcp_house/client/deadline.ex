@@ -1,7 +1,17 @@
 defmodule McpHouse.Client.Deadline do
   @moduledoc false
 
+  def from_timeout(timeout), do: System.monotonic_time(:millisecond) + timeout
   def remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  def sleep(deadline, delay) do
+    if delay < remaining(deadline) do
+      Process.sleep(delay)
+      :ok
+    else
+      {:error, :timeout}
+    end
+  end
 
   def run(deadline, callback, failure) do
     case remaining(deadline) do

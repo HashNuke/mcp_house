@@ -10,10 +10,15 @@ defmodule McpHouse.Client.Credentials do
 
   def new(opts) do
     fields = [:headers, :request_headers, :cleanup_headers, :header_max_bytes]
-    managed? = Enum.any?(fields, &Keyword.has_key?(opts, &1)) or not is_nil(opts[:admit])
+    bounded? = Keyword.has_key?(opts, :limits) or not is_nil(opts[:network_policy])
+
+    managed? =
+      Enum.any?(fields, &Keyword.has_key?(opts, &1)) or not is_nil(opts[:admit]) or
+        (bounded? and not is_nil(opts[:bearer_token]))
 
     %{
       managed: managed?,
+      bounded: bounded?,
       static: Keyword.get(opts, :headers, []),
       provider: opts[:request_headers],
       cleanup: opts[:cleanup_headers],
@@ -28,18 +33,29 @@ defmodule McpHouse.Client.Credentials do
     end
   end
 
-  def headers(%{managed: false}, bearer, context, wire, _deadline) do
-    with {:ok, headers} <- bearer_headers(bearer, context.endpoint), do: {:ok, wire ++ headers}
+  def headers(%{managed: false} = config, bearer, context, wire, deadline) do
+    with {:ok, headers} <- bearer_headers(config, bearer, context.endpoint, deadline),
+         do: {:ok, wire ++ headers}
   end
 
   def headers(config, bearer, context, wire, deadline) do
     with :ok <- secure_provider(config, bearer, context.endpoint),
          {:ok, static} <- validate(config.static, [], config.max_bytes),
-         {:ok, bearer_headers} <- bearer_headers(bearer, context.endpoint),
+         {:ok, bearer_headers} <- bearer_headers(config, bearer, context.endpoint, deadline),
          {:ok, provided} <- provider_headers(config.provider, context, deadline) do
       validate(static ++ bearer_headers ++ provided, wire, config.max_bytes)
     end
   end
+
+  defp bearer_headers(%{bounded: true}, bearer, endpoint, deadline) when is_function(bearer, 0) do
+    Deadline.run(
+      deadline,
+      fn -> bearer_headers(bearer, endpoint) end,
+      {:error, :credentials_failed}
+    )
+  end
+
+  defp bearer_headers(_config, bearer, endpoint, _deadline), do: bearer_headers(bearer, endpoint)
 
   defp secure_provider(%{static: [], provider: nil}, nil, _endpoint), do: :ok
   defp secure_provider(_config, _bearer, endpoint), do: secure_headers(:configured, endpoint)

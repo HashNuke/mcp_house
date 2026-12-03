@@ -10,7 +10,12 @@ defmodule McpHouse.ClientSSETest do
   end
 
   test "accepts CR-only frames and ignores non-data fields" do
-    assert {["message"], ""} = SSE.feed("", "id: x\revent: message\rdata: message\r\r")
+    assert {["message"], _pending} = SSE.feed("", "id: x\revent: message\rdata: message\r\r")
+  end
+
+  test "an exact-limit frame keeps its size when a CRLF delimiter spans reads" do
+    assert {:ok, [%{data: "a"}], pending} = SSE.bounded_frames("", "data: a\r\n\r", 7)
+    assert {:ok, [%{data: "b"}], ""} = SSE.bounded_frames(pending, "\ndata: b\r\n\r\n", 7)
   end
 
   test "retains resume fields from frames with or without data" do

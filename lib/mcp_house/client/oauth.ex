@@ -7,7 +7,7 @@ defmodule McpHouse.Client.OAuth do
   token to McpHouse.Client.connect/2 through its bearer_token option.
   """
 
-  alias McpHouse.Client.HTTP
+  alias McpHouse.Client.{Deadline, HTTP, Limits}
 
   @derive {Inspect, only: [:resource, :issuer]}
   defstruct [
@@ -18,7 +18,8 @@ defmodule McpHouse.Client.OAuth do
     :scope,
     :require_issuer,
     :timeout,
-    :network_policy
+    :network_policy,
+    :limits
   ]
 
   defmodule Transaction do
@@ -32,13 +33,20 @@ defmodule McpHouse.Client.OAuth do
 
   Pass the same :network_policy used by McpHouse.Client.connect/2 to validate
   the destination of every discovery, token exchange, and refresh request.
+  Supply :limits to bound setup and the size of requests and responses.
   """
   def discover(resource, opts) when is_binary(resource) do
     timeout = Keyword.get(opts, :timeout, 30_000)
-    network_policy = Keyword.get(opts, :network_policy)
-    transport = {timeout, network_policy}
 
-    with {:ok, endpoint} <- secure_uri(resource),
+    with {:ok, limits} <- Limits.new(Keyword.get(opts, :limits, []), timeout),
+         transport =
+           transport(
+             timeout,
+             limits,
+             Keyword.get(opts, :network_policy),
+             Limits.setup_timeout(limits, timeout)
+           ),
+         {:ok, endpoint} <- secure_uri(resource),
          {:ok, issuer} <- secure_uri(Keyword.get(opts, :issuer)),
          {:ok, challenge} <- challenge(endpoint, transport),
          {:ok, metadata} <- protected_metadata(endpoint, challenge, transport),
@@ -127,7 +135,8 @@ defmodule McpHouse.Client.OAuth do
       {"accept", "application/json"}
     ]
 
-    transport = {oauth.timeout, oauth.network_policy}
+    transport =
+      transport(oauth.timeout, oauth.limits || %Limits{}, oauth.network_policy, oauth.timeout)
 
     case exchange(oauth.token, "POST", headers, form, :document, transport) do
       {:ok, 200, _headers, body} -> decode_tokens(body)
@@ -233,7 +242,7 @@ defmodule McpHouse.Client.OAuth do
 
   defp verify_issuer(_metadata, _issuer), do: {:error, :oauth_issuer_mismatch}
 
-  defp authorization_metadata(issuer, issuer_string, {timeout, network_policy} = transport) do
+  defp authorization_metadata(issuer, issuer_string, transport) do
     path = String.trim_trailing(issuer.path || "", "/")
 
     urls = [
@@ -258,8 +267,9 @@ defmodule McpHouse.Client.OAuth do
          issuer: issuer_string,
          authorize: authorize,
          token: token,
-         timeout: timeout,
-         network_policy: network_policy,
+         timeout: transport.timeout,
+         network_policy: transport.network_policy,
+         limits: transport.limits,
          require_issuer: metadata["authorization_response_iss_parameter_supported"] == true
        }}
     else
@@ -292,9 +302,20 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  defp exchange(endpoint, method, headers, body, response, {timeout, network_policy}) do
-    HTTP.exchange(endpoint, method, headers, body, response, timeout,
-      network_policy: network_policy
+  defp transport(timeout, limits, network_policy, budget) do
+    %{
+      timeout: timeout,
+      limits: limits,
+      network_policy: network_policy,
+      deadline: Deadline.from_timeout(budget)
+    }
+  end
+
+  defp exchange(endpoint, method, headers, body, response, transport) do
+    HTTP.exchange(endpoint, method, headers, body, response, transport.timeout,
+      network_policy: transport.network_policy,
+      limits: transport.limits,
+      deadline: transport.deadline
     )
   end
 

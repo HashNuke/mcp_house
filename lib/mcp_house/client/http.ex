@@ -1,24 +1,30 @@
 defmodule McpHouse.Client.HTTP do
   @moduledoc false
 
-  alias McpHouse.Client.{Deadline, NetworkPolicy, SSE}
+  alias McpHouse.Client.{Deadline, Limits, NetworkPolicy, SSE}
   alias Mint.HTTP
   alias Plug.Conn.Utils
 
   def exchange(endpoint, method, headers, body, response, timeout, opts \\ [])
       when is_integer(timeout) and timeout > 0 do
-    deadline = System.monotonic_time(:millisecond) + timeout
+    deadline = Keyword.get_lazy(opts, :deadline, fn -> Deadline.from_timeout(timeout) end)
 
     state = %{
       status: nil,
       mode: nil,
       headers: [],
       buffer: "",
+      limits: Keyword.get(opts, :limits, %Limits{}),
+      response_bytes: 0,
+      stream_bytes: 0,
+      idle_deadline: nil,
+      deadline: deadline,
       last_event_id: nil,
       retry: 1_000,
       resume: Keyword.get(opts, :resume, false),
       notify: Keyword.get(opts, :on_notification),
       handle_request: Keyword.get(opts, :on_request),
+      bounded_callbacks: Keyword.get(opts, :bounded_callbacks, false),
       authorize: Keyword.get(opts, :authorize),
       network_policy: Keyword.get(opts, :network_policy),
       admit: Keyword.get(opts, :admit),
@@ -33,7 +39,15 @@ defmodule McpHouse.Client.HTTP do
       on_closed_before_ack: Keyword.get(opts, :on_closed_before_ack)
     }
 
-    send_request(endpoint, method, headers, body, response, deadline, state)
+    send_request(
+      endpoint,
+      method,
+      [{"accept-encoding", "identity"} | headers],
+      body,
+      response,
+      deadline,
+      state
+    )
   end
 
   defp send_request(endpoint, method, headers, body, response, deadline, state) do
@@ -41,6 +55,7 @@ defmodule McpHouse.Client.HTTP do
       Map.merge(state.request_context, %{
         endpoint: endpoint,
         http_method: method,
+        deadline: deadline,
         resuming?: not is_nil(state.last_event_id)
       })
 
@@ -48,6 +63,7 @@ defmodule McpHouse.Client.HTTP do
 
     result =
       with :ok <- check_deadline(deadline),
+           :ok <- check_size(body_size(body), state.limits, :request_bytes),
            {:ok, addresses, tls_opts} <- targets(endpoint, state.network_policy, deadline),
            {:ok, wire_headers} <- prepare_headers(state, headers, deadline) do
         endpoint
@@ -106,12 +122,28 @@ defmodule McpHouse.Client.HTTP do
       try do
         with {:ok, headers} <- finalize_headers(state, headers, deadline),
              :ok <- admit_request(state, deadline),
-             :ok <- check_deadline(deadline) do
+             :ok <- set_send_timeout(conn, endpoint.scheme, deadline) do
           send_wire_request(conn, endpoint, method, headers, body, response, deadline, state)
         end
       after
         HTTP.close(conn)
       end
+    end
+  end
+
+  defp set_send_timeout(conn, scheme, deadline) do
+    case Deadline.remaining(deadline) do
+      0 -> {:error, :timeout}
+      remaining -> set_socket_options(conn, scheme, send_timeout: remaining)
+    end
+  end
+
+  defp set_socket_options(conn, scheme, opts) do
+    transport = if scheme == "https", do: :ssl, else: :inet
+
+    case transport.setopts(HTTP.get_socket(conn), opts) do
+      :ok -> :ok
+      {:error, reason} -> transport_error(%Mint.TransportError{reason: reason})
     end
   end
 
@@ -127,7 +159,8 @@ defmodule McpHouse.Client.HTTP do
     scheme = if endpoint.scheme == "https", do: :https, else: :http
     tls_opts = if scheme == :https, do: tls_opts, else: []
 
-    transport_opts = [timeout: remaining, send_timeout: remaining] ++ tls_opts
+    transport_opts =
+      [timeout: remaining, send_timeout: remaining, send_timeout_close: true] ++ tls_opts
 
     transport_opts =
       if is_tuple(address) and tuple_size(address) == 8,
@@ -191,37 +224,42 @@ defmodule McpHouse.Client.HTTP do
   defp maybe_resume({:resume, state}, endpoint, headers, response, deadline) do
     %{last_event_id: event_id, retry: retry} = state
 
-    if retry < deadline - System.monotonic_time(:millisecond) do
-      Process.sleep(retry)
+    case Deadline.sleep(deadline, retry) do
+      :ok ->
+        resume_request(state, endpoint, headers, response, deadline, event_id)
 
-      headers =
-        Enum.reject(headers, fn {name, _} ->
-          name in ["accept", "content-type", "last-event-id"]
-        end)
-
-      headers = [{"accept", "text/event-stream"}, {"last-event-id", event_id} | headers]
-      headers = put_initialize_session(headers, state)
-      context = Map.update(state.request_context, :purpose, :resume, &resume_purpose/1)
-
-      context =
-        if state.initialize_session,
-          do: Map.put(context, :session_id, state.initialize_session),
-          else: context
-
-      send_request(endpoint, "GET", headers, nil, response, deadline, %{
-        state
-        | status: nil,
-          headers: [],
-          mode: nil,
-          buffer: "",
-          request_context: context
-      })
-    else
-      capture_initialize_error({:error, :timeout}, state)
+      error ->
+        capture_initialize_error(error, state)
     end
   end
 
   defp maybe_resume(result, _endpoint, _headers, _response, _deadline), do: result
+
+  defp resume_request(state, endpoint, headers, response, deadline, event_id) do
+    headers =
+      Enum.reject(headers, fn {name, _} ->
+        name in ["accept", "content-type", "last-event-id"]
+      end)
+
+    headers = [{"accept", "text/event-stream"}, {"last-event-id", event_id} | headers]
+    headers = put_initialize_session(headers, state)
+    context = Map.update(state.request_context, :purpose, :resume, &resume_purpose/1)
+
+    context =
+      if state.initialize_session,
+        do: Map.put(context, :session_id, state.initialize_session),
+        else: context
+
+    send_request(endpoint, "GET", headers, nil, response, deadline, %{
+      state
+      | status: nil,
+        headers: [],
+        mode: nil,
+        buffer: "",
+        response_bytes: 0,
+        request_context: context
+    })
+  end
 
   defp resume_purpose(:cleanup), do: :cleanup
   defp resume_purpose(_purpose), do: :resume
@@ -230,12 +268,9 @@ defmodule McpHouse.Client.HTTP do
   defp path(%URI{path: path, query: query}), do: (path || "/") <> "?" <> query
 
   defp receive_response(conn, ref, id, deadline, state) do
-    remaining =
-      if state.stream_ready,
-        do: :infinity,
-        else: deadline - System.monotonic_time(:millisecond)
+    remaining = Deadline.remaining(current_deadline(state))
 
-    if remaining == :infinity or remaining > 0 do
+    if remaining > 0 do
       conn
       |> HTTP.recv(0, remaining)
       |> handle_receive(ref, id, deadline, state)
@@ -293,7 +328,7 @@ defmodule McpHouse.Client.HTTP do
     do: {:ok, status, headers}
 
   defp handle_event({:headers, ref, headers}, ref, :document, state),
-    do: {:more, %{state | headers: headers, mode: :document}}
+    do: response_mode(headers, :document, state)
 
   defp handle_event({:headers, ref, headers}, ref, _id, %{mode: nil} = state) do
     state = track_initialize_session(state, headers)
@@ -301,10 +336,10 @@ defmodule McpHouse.Client.HTTP do
 
     case Utils.media_type(content_type) do
       {:ok, "text", "event-stream", _params} ->
-        open_stream(%{state | mode: :sse, headers: headers})
+        with {:more, state} <- response_mode(headers, :sse, state), do: open_stream(state)
 
       {:ok, "application", "json", _params} ->
-        {:more, %{state | mode: :json, headers: headers}}
+        response_mode(headers, :json, state)
 
       _ ->
         capture_initialize_error({:error, {:http, state.status}}, %{state | headers: headers})
@@ -312,24 +347,20 @@ defmodule McpHouse.Client.HTTP do
   end
 
   defp handle_event({:data, ref, chunk}, ref, id, %{mode: :sse} = state) do
-    {frames, buffer} = SSE.frames(state.buffer, chunk)
-
-    Enum.reduce_while(frames, {:more, %{state | buffer: buffer}}, fn frame, {:more, current} ->
-      current = %{
-        current
-        | last_event_id: frame.id || current.last_event_id,
-          retry: frame.retry || current.retry
-      }
-
-      case stream_frame(frame.data, id, current) do
-        {:more, state} -> {:cont, {:more, state}}
-        result -> {:halt, result}
-      end
-    end)
+    with {:ok, state} <- count_response_bytes(state, chunk),
+         {:ok, state} <- count_stream_bytes(state, chunk),
+         {:ok, frames, pending} <-
+           SSE.bounded_frames(state.buffer, chunk, state.limits.sse_frame_bytes) do
+      consume_frames(frames, id, %{state | buffer: pending, idle_deadline: idle_deadline(state)})
+    end
   end
 
-  defp handle_event({:data, ref, data}, ref, _id, state),
-    do: {:more, %{state | buffer: state.buffer <> data}}
+  defp handle_event({:data, ref, data}, ref, _id, state) do
+    with {:ok, state} <- count_response_bytes(state, data),
+         {:ok, state} <- count_resumed_bytes(state, data) do
+      {:more, %{state | buffer: state.buffer <> data}}
+    end
+  end
 
   defp handle_event({:done, ref}, ref, :document, state),
     do: {:ok, state.status, state.headers, state.buffer}
@@ -348,6 +379,54 @@ defmodule McpHouse.Client.HTTP do
   defp handle_event({:done, ref}, ref, _id, state), do: {:error, {:http, state.status}}
   defp handle_event({:error, ref, error}, ref, _id, state), do: receive_failure(error, state)
   defp handle_event(_event, _ref, _id, state), do: {:more, state}
+
+  defp response_mode(headers, mode, state) do
+    case for({"content-encoding", encoding} <- headers, do: String.downcase(encoding, :ascii)) do
+      values when values in [[], ["identity"]] -> {:more, %{state | headers: headers, mode: mode}}
+      _ -> capture_initialize_error({:error, :unsupported_content_encoding}, state)
+    end
+  end
+
+  defp body_size(nil), do: 0
+  defp body_size(body), do: byte_size(body)
+
+  defp check_size(size, limits, key) do
+    if size <= Map.fetch!(limits, key), do: :ok, else: {:error, {:size_limit, key}}
+  end
+
+  defp count_response_bytes(state, data) do
+    size = state.response_bytes + byte_size(data)
+
+    with :ok <- check_size(size, state.limits, :response_bytes),
+         do: {:ok, %{state | response_bytes: size}}
+  end
+
+  defp count_stream_bytes(state, data) do
+    size = state.stream_bytes + byte_size(data)
+
+    with :ok <- check_size(size, state.limits, :sse_stream_bytes),
+         do: {:ok, %{state | stream_bytes: size}}
+  end
+
+  defp count_resumed_bytes(%{request_context: %{resuming?: true}} = state, data),
+    do: count_stream_bytes(state, data)
+
+  defp count_resumed_bytes(state, _data), do: {:ok, state}
+
+  defp consume_frames(frames, id, state) do
+    Enum.reduce_while(frames, {:more, state}, fn frame, {:more, current} ->
+      current = %{
+        current
+        | last_event_id: frame.id || current.last_event_id,
+          retry: frame.retry || current.retry
+      }
+
+      case stream_frame(frame.data, id, current) do
+        {:more, state} -> {:cont, {:more, state}}
+        result -> {:halt, result}
+      end
+    end)
+  end
 
   def session_id(headers) do
     case for({"mcp-session-id", value} <- headers, do: value) do
@@ -400,8 +479,13 @@ defmodule McpHouse.Client.HTTP do
     end
   end
 
-  defp answer_request(message, %{handle_request: handler} = state) when is_function(handler, 1) do
-    case handler.(message) do
+  defp answer_request(message, %{handle_request: handler} = state) when is_function(handler, 3) do
+    context =
+      if state.initialize_session,
+        do: Map.put(state.request_context, :session_id, state.initialize_session),
+        else: state.request_context
+
+    case handler.(message, context, current_deadline(state)) do
       :ok -> {:more, state}
       {:error, _reason} = error -> error
     end
@@ -410,7 +494,7 @@ defmodule McpHouse.Client.HTTP do
   defp answer_request(_message, _state), do: {:error, :invalid_response}
 
   defp notify(message, %{notify: {handler, context}} = state) do
-    case handler.(message, context) do
+    case stream_callback(state, fn -> handler.(message, context) end) do
       {:ok, context} ->
         {:more,
          %{state | notify: {handler, context}, stream_ready: state.long_lived == :after_ack}}
@@ -421,8 +505,7 @@ defmodule McpHouse.Client.HTTP do
   end
 
   defp notify(message, state) do
-    if state.notify, do: state.notify.(message)
-    {:more, state}
+    optional_stream_callback(state, state.notify, [message], {:more, state})
   end
 
   defp open_stream(%{status: status, long_lived: mode})
@@ -430,16 +513,38 @@ defmodule McpHouse.Client.HTTP do
        do: {:error, {:http, status}}
 
   defp open_stream(state) do
-    if state.on_open, do: state.on_open.()
-    {:more, %{state | stream_ready: state.long_lived == :sse}}
+    opened = %{
+      state
+      | stream_ready: state.long_lived == :sse,
+        idle_deadline: idle_deadline(state)
+    }
+
+    optional_stream_callback(state, state.on_open, [], {:more, opened})
   end
+
+  defp idle_deadline(state), do: Deadline.from_timeout(state.limits.stream_idle_timeout)
+  defp current_deadline(%{stream_ready: true, idle_deadline: deadline}), do: deadline
+  defp current_deadline(%{deadline: deadline}), do: deadline
+
+  defp optional_stream_callback(_state, nil, _args, result), do: result
+
+  defp optional_stream_callback(state, callback, args, result) do
+    stream_callback(state, fn ->
+      apply(callback, args)
+      result
+    end)
+  end
+
+  defp stream_callback(%{bounded_callbacks: true} = state, callback),
+    do: Deadline.run(current_deadline(state), callback, {:error, :stream_callback_failed})
+
+  defp stream_callback(_state, callback), do: callback.()
 
   defp complete_response(
          {:ok, _result, _headers} = result,
          %{long_lived: :after_ack, stream_ready: false} = state
        ) do
-    if state.on_closed_before_ack, do: state.on_closed_before_ack.(%{})
-    result
+    optional_stream_callback(state, state.on_closed_before_ack, [%{}], result)
   end
 
   defp complete_response(result, _state), do: result
