@@ -370,3 +370,14 @@ in `mix.exs`. Rename the `## Unreleased` heading in `CHANGELOG.md` to
 `## X.Y.Z - YYYY-MM-DD` and commit the release notes with the version change.
 Then run `bin/release` to create
 the local `vX.Y.Z` tag. Pushing the tag and publishing to Hex are separate steps.
+
+For the official conformance smoke tests, use Node 26.8.1 and Python 3.9+
+and run `npm ci --ignore-scripts --prefix conformance` followed by
+`mix test --only conformance`. Run one scenario with
+`scripts/conformance modern client http-custom-headers`. The first argument
+selects the modern or legacy runner, the second selects client or server.
+Omit the scenario to collect diagnostic results for the full selected suite.
+The modern profile exercises 2026-07-28, and the historical legacy profile
+uses 2025-11-25. Each run prints the directory containing its sanitized
+`report.json`. Full-suite results include scenarios beyond the fixtures'
+current coverage. CI checks the supported smoke cases.

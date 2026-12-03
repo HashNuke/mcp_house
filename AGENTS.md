@@ -72,3 +72,8 @@ the release preparation (including any version bump) before running
 `bin/release`. The script rejects even an empty `## Unreleased` section.
 Create a fresh `## Unreleased` above the latest release with the first
 user-facing change after the tag.
+
+## Implementation review
+
+Have both Astra at xhigh reasoning effort and Claude Opus 5.5 review every
+implementation. Address their findings and report any unavailable review.

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+(( $# == 2 || $# == 3 )) || { echo "Expected profile, role and optional scenario" >&2; exit 2; }
+umask 077
+profile=${1:-}
+role=${2:-}
+case "$profile/$role" in
+  modern/client|modern/server) selection=(--suite all --spec-version 2026-07-28) ;;
+  legacy/client) selection=(--suite core) ;;
+  legacy/server) selection=(--suite active) ;;
+  *) echo "Usage: scripts/conformance modern|legacy client|server [scenario]" >&2; exit 2 ;;
+esac
+if [[ $# == 3 ]]; then
+  selection=(--scenario "$3" "${selection[@]:2}")
+fi
+expected=$(node -p "require('./conformance/package.json').engines.node")
+[[ $(node -p process.versions.node) == "$expected" ]] || { echo "Use Node $expected" >&2; exit 2; }
+pin=$(node -p "require('./conformance/package.json').dependencies['$profile'].split('@').pop()")
+installed=$(node -p "require('./conformance/node_modules/$profile/package.json').version")
+[[ $pin == "$installed" ]] || { echo "Install the locked conformance packages" >&2; exit 2; }
+unset MCP_CONFORMANCE_CONTEXT MCP_CONFORMANCE_SCENARIO
+export MCP_CONFORMANCE_PROTOCOL_VERSION=2025-11-25
+[[ $profile != modern ]] || export MCP_CONFORMANCE_PROTOCOL_VERSION=2026-07-28
+export MIX_ENV=test
+export ERL_FLAGS="${ERL_FLAGS:-} +S 2:2 +SDio 1 +SDcpu 1"
+mix compile --quiet
+export ERL_LIBS="$PWD/_build/test/lib"
+mkdir -p tmp/conformance
+out=$(mktemp -d "tmp/conformance/$profile-$role.XXXXXXXX")
+chmod 700 "$out"
+runner="conformance/node_modules/$profile/dist/index.js"
+if [[ $role == server ]]; then
+  mix run conformance/server.exs "$profile" "$out/url" >"$out/server.log" 2>&1 &
+  server=$!
+  trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+  for ((i=0;i<200;i++)); do
+    [[ -s "$out/url" ]] && break
+    kill -0 "$server" || { cat "$out/server.log" >&2; exit 1; }
+    sleep 0.1
+  done
+  [[ -s "$out/url" ]] || { echo "Server startup timed out" >&2; exit 1; }
+  target=(--url "$(cat "$out/url")")
+else
+  target=(--command "exec elixir conformance/client.exs" --timeout 120000)
+fi
+echo "Results: $out"
+status=0
+node "$runner" "$role" "${target[@]}" "${selection[@]}" --output-dir "$out" >"$out/runner.log" 2>&1 || status=$?
+python3 conformance/report.py "$out" "$profile" "$role" "$status" "${selection[@]}"
+exit "$status"

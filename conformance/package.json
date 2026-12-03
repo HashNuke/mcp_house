@@ -1,0 +1,9 @@
+{
+  "name": "mcp-house-conformance",
+  "private": true,
+  "engines": { "node": "26.8.1" },
+  "dependencies": {
+    "modern": "npm:@modelcontextprotocol/conformance@0.2.0-alpha.11",
+    "legacy": "npm:@modelcontextprotocol/conformance@0.1.16"
+  }
+}
