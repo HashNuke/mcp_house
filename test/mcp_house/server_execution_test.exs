@@ -117,18 +117,17 @@ defmodule McpHouse.ServerExecutionTest do
 
     handler = fn _, _ ->
       send(owner, {:working, self()})
-      Process.sleep(500)
-      {:ok, "late"}
+      Process.sleep(:infinity)
     end
 
     opts = options(handler, handler_timeout: 10_000)
 
     caller = spawn(fn -> call(opts, @legacy) end)
-    assert_receive {:working, worker}
+    assert_receive {:working, worker}, 2_500
     refute worker == caller
     monitor = Process.monitor(worker)
     Process.exit(caller, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1_000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2_500
   end
 
   test "telemetry reports only bounded outcome and native duration" do
