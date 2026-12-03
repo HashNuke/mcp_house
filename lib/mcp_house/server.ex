@@ -9,6 +9,10 @@ defmodule McpHouse.Server do
   `{:ok, value}` or `{:error, value}`. Supply UTF-8 text or a JSON object.
   Objects appear in both structuredContent and text content.
 
+  Optional tool `:annotations` appear in the listing. Set `:tool_visible?`
+  to a function of tool name and connection to apply the host's catalog policy
+  to both listing and direct invocation.
+
   Hosts own authentication and listener supervision. Set `:allowed_origins`
   to the exact browser origins permitted to call the endpoint. Requests
   without an Origin header are accepted.

@@ -71,6 +71,10 @@ end
 
 Authenticate the request in the host pipeline before forwarding. Handlers
 receive the connection with its assigns and the schema-validated arguments.
+Set `:tool_visible?` to a two-argument function of tool name and connection
+to filter both listings and direct calls for the authenticated actor. Put
+resource-specific authorization in the handler. Tool registrations can
+include an `:annotations` map with hints such as `"readOnlyHint"`.
 Return `{:ok, value}` or `{:error, user_facing_value}`, using UTF-8 text or
 a JSON object. An object appears as both `structuredContent` and JSON text.
 Browser callers require an exact origin in the Plug's `:allowed_origins` list.
