@@ -4,6 +4,7 @@ defmodule McpHouse.ServerPythonTest do
   defmodule Router do
     use Plug.Router
 
+    plug(:authenticate)
     plug(:match)
     plug(:dispatch)
 
@@ -36,12 +37,44 @@ defmodule McpHouse.ServerPythonTest do
       ]
     )
 
+    forward("/session",
+      to: McpHouse.Server,
+      init_opts: [
+        name: "session server",
+        version: "1",
+        protocol_versions: ["2025-11-25"],
+        sessions: [
+          namespace: "test",
+          principal: &__MODULE__.principal/1,
+          store: {McpHouse.Server.SessionStore.Memory, __MODULE__.Sessions}
+        ],
+        tools: [
+          %{
+            name: "echo",
+            description: "Echo",
+            input_schema: %{"type" => "object"},
+            handler: &__MODULE__.echo/2
+          }
+        ]
+      ]
+    )
+
+    defp authenticate(conn, _) do
+      if Plug.Conn.get_req_header(conn, "authorization") == ["Bearer test-client"] do
+        Plug.Conn.assign(conn, :client_id, "client")
+      else
+        conn
+      end
+    end
+
+    def principal(conn), do: conn.assigns[:client_id]
     def search(args, _conn), do: {:ok, args}
 
     def echo(%{"text" => text}, _conn), do: {:ok, text}
   end
 
   setup do
+    start_supervised!({McpHouse.Server.SessionStore.Memory, name: Router.Sessions})
     pid = start_supervised!({Bandit, plug: Router, ip: {127, 0, 0, 1}, port: 0})
     {:ok, {_ip, port}} = ThousandIsland.listener_info(pid)
 
@@ -54,6 +87,11 @@ defmodule McpHouse.ServerPythonTest do
   @tag :python
   test "Python discovers the mounted server and calls its echo tool", %{sdk: sdk, url: url} do
     run_python(sdk, "python_mcp_server_probe.py", [url <> "/mcp"])
+  end
+
+  @tag :python
+  test "Python auto-negotiates a principal-bound session and closes it", %{sdk: sdk, url: url} do
+    run_python(sdk, "python_mcp_handshake.py", [url <> "/session"])
   end
 
   @tag :python_server_contract
