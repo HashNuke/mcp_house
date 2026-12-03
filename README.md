@@ -101,9 +101,8 @@ end
 
 The client accepts JSON and SSE replies over Streamable HTTP. A tool execution
 error is reported in the result's `"isError"` field. A JSON-RPC error returns
-`{:error, {:rpc, error}}`. See the
-[client milestone](https://github.com/HashNuke/mcp_house/blob/main/docs/milestones/client.md)
-for the Python interoperability suite.
+`{:error, {:rpc, error}}`. Run `bin/setup-tests` and then `mix test --include python` to exercise the
+client against the Python SDK.
 
 The client defaults to automatic negotiation. To start directly with the
 2025-11-25 handshake, use
@@ -236,9 +235,8 @@ end
 
 Calls by name still work. If the server rejects a modern call with a header
 mismatch, McpHouse refreshes the tool definition and retries once when the
-headers change. See the
-[tool header milestone](https://github.com/HashNuke/mcp_house/blob/main/docs/milestones/client-tool-headers.md)
-for the interoperability checks.
+headers change. The [Python interoperability tests](test/mcp_house/client_python_test.exs)
+exercise this retry against an annotated tool.
 
 ## Resources, prompts, and completions
 
