@@ -37,7 +37,7 @@ jobs:
           path: vendor/mcp-python-sdk
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.1
         with:
           enable-cache: false
 
