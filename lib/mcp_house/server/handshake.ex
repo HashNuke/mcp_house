@@ -4,11 +4,13 @@ defmodule McpHouse.Server.Handshake do
   alias McpHouse.Server.{Headers, Sessions}
   @modern "2026-07-28"
   @legacy ["2025-11-25", "2025-06-18"]
+  @supported [@modern | @legacy]
+
   def configure(opts) do
-    versions = Keyword.get(opts, :protocol_versions, [@modern])
+    versions = Keyword.get(opts, :protocol_versions, @supported)
 
     unless is_list(versions) and versions != [] and
-             Enum.all?(versions, &(&1 in [@modern | @legacy])) and versions == Enum.uniq(versions),
+             Enum.all?(versions, &(&1 in @supported)) and versions == Enum.uniq(versions),
            do: raise(ArgumentError, "expected distinct supported protocol_versions")
 
     sessions = Sessions.config(Keyword.get(opts, :sessions))
@@ -46,10 +48,15 @@ defmodule McpHouse.Server.Handshake do
   end
 
   defp future_modern_offer?([rev], conn, body, %{modern: true}) when rev not in @legacy do
-    get_req_header(conn, "mcp-session-id") == [] and modern_meta?(body)
+    get_req_header(conn, "mcp-session-id") == [] and (modern_meta?(body) or notification?(body))
   end
 
   defp future_modern_offer?(_, _, _, _), do: false
+
+  defp notification?(%{"jsonrpc" => "2.0", "method" => method} = body),
+    do: is_binary(method) and not Map.has_key?(body, "id")
+
+  defp notification?(_), do: false
 
   defp modern_fields?(conn, body) do
     Enum.any?(conn.req_headers, fn {name, _} -> modern_header?(name) end) or modern_meta?(body)

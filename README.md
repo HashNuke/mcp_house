@@ -10,7 +10,7 @@ or call tools on other MCP servers from Elixir.
 - [Serve tools](#serve-an-mcp-tool) from an existing router. Handlers receive validated arguments and the Plug connection, so they can use the identity your app has already authenticated.
 - [Call tools](#call-an-mcp-tool) over Streamable HTTP or [start a local server over stdio](#optional-stdio-transport). The client can also [read resources, fetch prompts, and request completions](#resources-prompts-and-completions).
 
-The Streamable HTTP server defaults to `2026-07-28` and supports opt-in `2025-11-25` and `2025-06-18` handshakes. The client supports `2026-07-28` and `2025-11-25`.
+The Streamable HTTP server accepts `2026-07-28` requests and both `2025-11-25` and `2025-06-18` handshakes by default. The client supports `2026-07-28` and `2025-11-25`.
 
 ## Installation
 
@@ -92,10 +92,16 @@ tests against the mounted Plug, and shuts down the listeners.
 
 ### Handshake-era clients and session storage
 
-The default endpoint serves stateless `2026-07-28` requests. Add
-`:protocol_versions` to accept the 2025 handshake. During `initialize`,
-the server accepts a supported offer or replies with the first enabled
-handshake revision. The following options enable both profiles.
+All three revisions work without session storage. During `initialize`, the
+server accepts an enabled handshake revision or offers the first enabled
+handshake revision (by default, `2025-11-25`).
+
+Set `:protocol_versions` to restrict a mount. For example, use
+`protocol_versions: ["2026-07-28"]` if an upstream access policy relies on
+the modern `Mcp-Method`, `Mcp-Name`, or `Mcp-Param-*` headers. The 2025
+handshakes carry the method and tool arguments in the JSON body.
+
+To bind handshake sessions to authenticated users, configure a session store.
 
 ~~~elixir
 defmodule MyApp.MCPIdentity do
@@ -104,7 +110,6 @@ end
 
 # Merge these options into the existing MCP mount options.
 [
-  protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"],
   sessions: [
     namespace: "public-catalog",
     principal: &MyApp.MCPIdentity.principal/1,

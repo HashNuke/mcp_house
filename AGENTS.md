@@ -7,6 +7,14 @@ other Elixir applications, including Phoenix apps.
 Keep project milestones, labnotes, and internal design documents in
 `~/notes/mcp_house` in the shared notes repository.
 
+## Protocol compatibility
+
+Enable every supported Streamable HTTP server revision by default. When adding a
+revision, preserve the existing revisions and the host's ability to restrict a
+mount with `:protocol_versions`. Keep tests for each default revision and for
+explicit restrictions. If a concrete security issue requires disabling an older
+revision, document the affected configurations, rationale, and migration path.
+
 ## Development workflow
 
 Use test-driven development for every implementation or behavior change. Write an

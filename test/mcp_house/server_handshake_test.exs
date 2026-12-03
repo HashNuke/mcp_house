@@ -165,6 +165,30 @@ defmodule McpHouse.ServerHandshakeTest do
     assert req(first, rpc("ping"), @newer, id).status == 404
   end
 
+  test "default mount serves both handshake revisions without session storage", %{raw: raw} do
+    opts = Server.init(Keyword.drop(raw, [:protocol_versions, :sessions]))
+
+    for rev <- [@newer, @older] do
+      conn = req(opts, init_body(rev))
+      assert conn.status == 200
+      assert result(conn)["protocolVersion"] == rev
+      assert get_resp_header(conn, "mcp-session-id") == []
+      assert %{"tools" => [_]} = result(req(opts, rpc("tools/list"), rev))
+    end
+  end
+
+  test "an explicit modern-only mount declines older handshakes", %{raw: raw} do
+    opts =
+      raw
+      |> Keyword.delete(:sessions)
+      |> Keyword.put(:protocol_versions, ["2026-07-28"])
+      |> Server.init()
+
+    for rev <- [@newer, @older] do
+      assert req(opts, init_body(rev)).status == 400
+    end
+  end
+
   test "handshake without storage issues no session ID and supports ordinary tools", %{raw: raw} do
     opts = Server.init(Keyword.delete(raw, :sessions))
     conn = req(opts, init_body(@older))
@@ -315,6 +339,11 @@ defmodule McpHouse.ServerHandshakeTest do
 
       assert %{"error" => %{"code" => -32_022, "data" => %{"supported" => [^modern]}}} =
                Jason.decode!(conn.resp_body)
+
+      notification = Map.delete(rpc("notifications/cancelled", %{"requestId" => 1}), "id")
+
+      assert %{"error" => %{"code" => -32_022}} =
+               opts |> req(notification, future) |> Map.fetch!(:resp_body) |> Jason.decode!()
 
       current =
         put_in(body, ["params", "_meta", "io.modelcontextprotocol/protocolVersion"], modern)
