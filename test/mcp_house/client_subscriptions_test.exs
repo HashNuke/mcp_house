@@ -164,6 +164,61 @@ defmodule McpHouse.ClientSubscriptionsTest do
     refute_receive {:unregistered, _}, 100
   end
 
+  test "an idle listener reopens without a cursor and stops if admission is revoked" do
+    owner = self()
+    retired = :atomics.new(1, [])
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "initialize", "id" => id} ->
+          json(conn, id, %{
+            "protocolVersion" => "2025-11-25",
+            "capabilities" => %{"tools" => %{"listChanged" => true}}
+          })
+
+        conn, %{"method" => "notifications/initialized"} ->
+          send_resp(conn, 202, "")
+
+        conn, nil ->
+          send(owner, {:get, get_req_header(conn, "last-event-id")})
+          conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
+          {:ok, conn} = chunk(conn, "retry: 1\n\n")
+          send(owner, {:opened, self()})
+
+          receive do
+            :disconnect -> conn
+          after
+            2_000 -> conn
+          end
+      end)
+
+    assert {:ok, client} =
+             Client.connect(url,
+               protocol_version: "2025-11-25",
+               limits: [setup_timeout: 300, stream_idle_timeout: 2_000],
+               admit: fn context ->
+                 if context.http_method == "GET", do: send(owner, {:admit, context})
+                 if :atomics.get(retired, 1) == 1, do: {:error, :retired}, else: :ok
+               end
+             )
+
+    assert {:ok, listener} =
+             Client.subscribe(client, %{"toolsListChanged" => true}, fn _ -> :ok end)
+
+    assert_receive {:admit, %{purpose: :operation, deadline: deadline}}, 1_000
+    assert_receive {:get, []}, 1_000
+    assert_receive {:opened, handler}, 1_000
+    Process.sleep(max(deadline - System.monotonic_time(:millisecond) + 1, 0))
+    send(handler, :disconnect)
+    assert_receive {:admit, %{purpose: :resume, resuming?: true}}, 1_000
+    assert_receive {:get, []}, 1_000
+    assert_receive {:opened, next_handler}, 1_000
+    :atomics.put(retired, 1, 1)
+    send(next_handler, :disconnect)
+    assert {:error, {:admission_denied, :retired}} = Client.await(listener)
+    refute_receive {:get, _}, 100
+  end
+
   test "legacy cancel reports an unsubscribe failure" do
     owner = self()
 

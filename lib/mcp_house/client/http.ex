@@ -59,7 +59,7 @@ defmodule McpHouse.Client.HTTP do
         endpoint: endpoint,
         http_method: method,
         deadline: deadline,
-        resuming?: not is_nil(state.last_event_id)
+        resuming?: state.request_context[:purpose] == :resume or not is_nil(state.last_event_id)
       })
 
     state = %{state | request_context: context}
@@ -80,10 +80,11 @@ defmodule McpHouse.Client.HTTP do
           {addresses, tls_opts}
         )
         |> maybe_resume_after_disconnect(state)
-        |> maybe_resume(endpoint, headers, response, deadline)
       end
 
-    capture_initialize_error(result, state)
+    result
+    |> capture_initialize_error(state)
+    |> maybe_resume(endpoint, headers, response, deadline)
   end
 
   defp targets(endpoint, nil, _deadline), do: NetworkPolicy.targets(endpoint, nil)
@@ -239,6 +240,7 @@ defmodule McpHouse.Client.HTTP do
 
   defp maybe_resume({:resume, state}, endpoint, headers, response, deadline) do
     %{last_event_id: event_id, retry: retry} = state
+    deadline = if response == :subscription, do: current_deadline(state), else: deadline
 
     case Deadline.sleep(deadline, retry) do
       :ok ->
@@ -257,7 +259,8 @@ defmodule McpHouse.Client.HTTP do
         name in ["accept", "content-type", "last-event-id"]
       end)
 
-    headers = [{"accept", "text/event-stream"}, {"last-event-id", event_id} | headers]
+    headers = [{"accept", "text/event-stream"} | headers]
+    headers = if event_id in [nil, ""], do: headers, else: [{"last-event-id", event_id} | headers]
     headers = put_initialize_session(headers, state)
     context = Map.update(state.request_context, :purpose, :resume, &resume_purpose/1)
 
@@ -273,7 +276,10 @@ defmodule McpHouse.Client.HTTP do
         mode: nil,
         buffer: "",
         response_bytes: 0,
-        request_context: context
+        request_context: context,
+        stream_ready: false,
+        deadline: deadline,
+        on_open: nil
     })
   end
 
@@ -505,6 +511,12 @@ defmodule McpHouse.Client.HTTP do
   end
 
   defp put_initialize_session(headers, _state), do: headers
+
+  defp stream_ended(
+         %{resume: true, long_lived: :sse, stream_ready: true, last_event_id: id} = state
+       )
+       when id in [nil, ""],
+       do: {:resume, state}
 
   defp stream_ended(%{resume: true, last_event_id: id} = state)
        when is_binary(id) and id != "" do

@@ -14,6 +14,8 @@ from mcp import Client
 from mcp.server.lowlevel import NotificationOptions
 from mcp.server.mcpserver import Context, MCPServer
 
+from python_mcp_peer import legacy_event_store
+
 
 async def main():
     assert version("mcp") == "2.3.0"
@@ -37,6 +39,11 @@ async def main():
                 await ctx.session.send_resource_updated(watched_uri)
         return "published"
 
+    @server.tool()
+    async def interrupt_listener(ctx: Context) -> str:
+        await ctx.close_standalone_sse_stream()
+        return "closed"
+
     async def subscribe(_ctx, params):
         nonlocal subscribed
         assert params.uri == watched_uri
@@ -56,7 +63,18 @@ async def main():
     lowlevel.create_initialization_options = functools.partial(
         lowlevel.create_initialization_options, NotificationOptions(resources_changed=True)
     )
-    app = server.streamable_http_app()
+    sdk_app = server.streamable_http_app(event_store=legacy_event_store(), retry_interval=5)
+
+    async def app(scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "GET":
+            headers = dict(scope["headers"])
+            if b"x-listener-generation" in headers:
+                print(json.dumps({
+                    "generation": headers[b"x-listener-generation"].decode(),
+                    "cursor": headers.get(b"last-event-id", b"").decode(),
+                    "session": headers[b"mcp-session-id"].decode(),
+                }), flush=True)
+        await sdk_app(scope, receive, send)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

@@ -454,7 +454,10 @@ defmodule McpHouse.Client do
   Filters take string keys such as `"toolsListChanged"`, `"promptsListChanged"`,
   or `"resourcesListChanged"` with value `true`. For updates to specific
   resources, pass a list of URIs under `"resourceSubscriptions"`.
-  Open one subscription per session on revision `2025-11-25`.
+  Open one subscription per session on revision `2025-11-25`. When its GET stream
+  disconnects, the listener reopens it with the latest event ID if available.
+  Recovery honors the stream idle deadline and runs the header and admission
+  callbacks again. The ready callback runs once.
   """
   def subscribe(%__MODULE__{endpoint: %URI{}} = client, filter, on_event, opts \\ [])
       when is_map(filter) and is_function(on_event, 1) do
@@ -536,7 +539,11 @@ defmodule McpHouse.Client do
     receiver = %{
       client
       | on_notification: &Subscription.legacy_event(&1, filter, on_event),
-        stream_options: [long_lived: :sse, on_open: fn -> if ready, do: ready.(filter) end]
+        stream_options: [
+          resume: true,
+          long_lived: :sse,
+          on_open: fn -> if ready, do: ready.(filter) end
+        ]
     }
 
     headers = [{"accept", "text/event-stream"} | session_headers(client)]
