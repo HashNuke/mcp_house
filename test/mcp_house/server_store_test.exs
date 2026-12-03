@@ -1,3 +1,4 @@
+Code.require_file("../support/sqlite_session_store.exs", __DIR__)
 Code.require_file("../../priv/session_store_contract.exs", __DIR__)
 
 defmodule McpHouse.Server.MemoryStoreTest do
@@ -14,5 +15,38 @@ defmodule McpHouse.Server.MemoryStoreTest do
   test "a stopped store reports an outage", %{store: {_, ref}} do
     GenServer.stop(ref)
     assert {:error, :unavailable} = Memory.open(ref, "A", "alice", "v1", 10, 25)
+  end
+end
+
+defmodule McpHouse.Server.SharedStoreTest do
+  use ExUnit.Case, async: true
+  use McpHouse.Server.SessionStore.Contract
+  alias McpHouse.Test.SQLiteStore
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    db = Path.join(dir, "sessions.db")
+    :ok = SQLiteStore.create(db)
+    %{store: {SQLiteStore, db}, advance: &SQLiteStore.advance(db, &1)}
+  end
+
+  test "a second BEAM node can admit and close the original node's session", %{store: {mod, db}} do
+    {:ok, id} = mod.open(db, "a", "alice", "v1", 100, 500)
+    {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"+S", ~c"2"]})
+
+    try do
+      :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
+      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
+
+      :peer.call(peer, Code, :require_file, [
+        Path.expand("../support/sqlite_session_store.exs", __DIR__)
+      ])
+
+      assert :ok = :peer.call(peer, mod, :admit, [db, "a", id, "alice", "v1", :request])
+      assert :ok = :peer.call(peer, mod, :close, [db, "a", id, "alice", "v1"])
+      assert {:error, :not_found} = mod.admit(db, "a", id, "alice", "v1", :request)
+    after
+      :peer.stop(peer)
+    end
   end
 end
