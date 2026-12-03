@@ -4,7 +4,7 @@ defmodule McpHouse.ClientPythonStdioTest do
   alias McpHouse.Client
 
   @moduletag :python
-  @sdk Path.expand("../../../mcp-python-sdk", __DIR__)
+  @sdk Path.expand("../../vendor/mcp-python-sdk", __DIR__)
 
   for revision <- ["2026-07-28", "2025-11-25"] do
     @tag revision: revision

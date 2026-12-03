@@ -4,7 +4,11 @@ defmodule McpHouse.ClientPythonTest do
   alias McpHouse.Client
 
   @moduletag :python
-  @sdk Path.expand("../../../mcp-python-sdk", __DIR__)
+  @sdk Path.expand("../../vendor/mcp-python-sdk", __DIR__)
+
+  test "defaults to the reference checkout inside the project" do
+    assert Path.relative_to(@sdk, Path.expand("../..", __DIR__)) == "vendor/mcp-python-sdk"
+  end
 
   for mode <- ["json", "sse"], revision <- ["2026-07-28", "2025-11-25"] do
     @tag mode: mode, revision: revision

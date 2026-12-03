@@ -7,7 +7,7 @@ the Elixir Plug server exists. [Transport specification](https://modelcontextpro
 
 ## Start with the reference exchange
 
-1. In the sibling checkout `../mcp-python-sdk` at tag `v2.3.0`, use the
+1. In the local checkout `vendor/mcp-python-sdk` at tag `v2.3.0`, use the
    upstream echo example. From its root, run
    `uv run --locked python -c 'from examples.mcpserver.simple_echo import mcp; mcp.run(transport="streamable-http", json_response=True)'`.
    The endpoint defaults to `http://127.0.0.1:8000/mcp`. [Echo source](https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/examples/mcpserver/simple_echo.py)
@@ -82,11 +82,11 @@ The separate HTTP+SSE transport from 2024-11-05 is outside this milestone.
 
 ## Run the interoperability suite
 
-With `uv` installed and the Python SDK checked out at tag `v2.3.0` in
-`../mcp-python-sdk`, run this from the McpHouse root.
+From the McpHouse root, clone the pinned SDK once and use `uv` to install its dependencies.
 
 ```sh
-uv sync --project ../mcp-python-sdk --locked --no-dev --python 3.13 && mix test --include python
+git clone --branch v2.3.0 https://github.com/modelcontextprotocol/python-sdk.git vendor/mcp-python-sdk
+uv sync --project vendor/mcp-python-sdk --locked --no-dev --python 3.13 && mix test --include python
 ```
 
 The acceptance tests launch the Python peer on an OS-assigned loopback port

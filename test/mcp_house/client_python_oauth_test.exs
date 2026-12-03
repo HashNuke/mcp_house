@@ -6,7 +6,7 @@ defmodule McpHouse.ClientPythonOAuthTest do
   alias McpHouse.Client.OAuth
 
   @moduletag :python
-  @sdk Path.expand("../../../mcp-python-sdk", __DIR__)
+  @sdk Path.expand("../../vendor/mcp-python-sdk", __DIR__)
 
   test "acquires and refreshes credentials for a protected Python SDK server" do
     %{"issuer" => issuer, "resource" => resource} = start_peer()
