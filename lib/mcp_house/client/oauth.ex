@@ -1,0 +1,358 @@
+defmodule McpHouse.Client.OAuth do
+  @moduledoc """
+  OAuth discovery and authorization-code flow for an HTTP MCP resource.
+
+  The host selects the trusted issuer, supplies an OAuth client ID and redirect
+  URI, handles consent and the callback, and owns token storage. Pass the access
+  token to McpHouse.Client.connect/2 through its bearer_token option.
+  """
+
+  alias McpHouse.Client.HTTP
+
+  @derive {Inspect, only: [:resource, :issuer]}
+  defstruct [:resource, :issuer, :authorize, :token, :scope, :require_issuer, :timeout]
+
+  defmodule Transaction do
+    @moduledoc false
+    @derive {Inspect, only: [:oauth]}
+    defstruct [:oauth, :client_id, :redirect_uri, :verifier, :state]
+  end
+
+  @doc "Discovers metadata for a protected MCP URL and a caller-selected issuer."
+  def discover(resource, opts) when is_binary(resource) do
+    timeout = Keyword.get(opts, :timeout, 30_000)
+
+    with {:ok, endpoint} <- secure_uri(resource),
+         {:ok, issuer} <- secure_uri(Keyword.get(opts, :issuer)),
+         {:ok, challenge} <- challenge(endpoint, timeout),
+         {:ok, metadata} <- protected_metadata(endpoint, challenge, timeout),
+         :ok <- verify_issuer(metadata, Keyword.fetch!(opts, :issuer)),
+         {:ok, oauth} <- authorization_metadata(issuer, Keyword.fetch!(opts, :issuer), timeout) do
+      scope = challenge_field(challenge, "scope") || metadata_scope(metadata)
+      {:ok, %{oauth | resource: metadata["resource"], scope: scope}}
+    end
+  end
+
+  @doc "Builds the browser URL and an opaque transaction for validating the callback."
+  def begin_authorization(%__MODULE__{} = oauth, opts) do
+    with client_id when is_binary(client_id) and client_id != "" <- Keyword.get(opts, :client_id),
+         redirect when is_binary(redirect) <- Keyword.get(opts, :redirect_uri),
+         {:ok, _redirect} <- secure_uri(redirect) do
+      transaction = %Transaction{
+        oauth: oauth,
+        client_id: client_id,
+        redirect_uri: redirect,
+        state: random_value(),
+        verifier: random_value()
+      }
+
+      params = %{
+        "response_type" => "code",
+        "client_id" => client_id,
+        "redirect_uri" => redirect,
+        "state" => transaction.state,
+        "code_challenge" => :sha256 |> :crypto.hash(transaction.verifier) |> base64(),
+        "code_challenge_method" => "S256",
+        "resource" => oauth.resource
+      }
+
+      scope = Keyword.get(opts, :scope, oauth.scope)
+      params = if is_binary(scope), do: Map.put(params, "scope", scope), else: params
+
+      {:ok, oauth.authorize |> URI.append_query(URI.encode_query(params)) |> URI.to_string(),
+       transaction}
+    else
+      _ -> {:error, :invalid_oauth_client}
+    end
+  end
+
+  @doc "Validates the callback state and issuer and exchanges the authorization code for tokens."
+  def exchange_code(%Transaction{} = transaction, callback) when is_map(callback) do
+    case callback do
+      %{"state" => state, "code" => code}
+      when is_binary(state) and is_binary(code) and code != "" ->
+        if Plug.Crypto.secure_compare(state, transaction.state) and
+             valid_callback_issuer?(transaction.oauth, callback["iss"]) do
+          token_request(transaction.oauth, transaction.client_id, %{
+            "grant_type" => "authorization_code",
+            "code" => code,
+            "redirect_uri" => transaction.redirect_uri,
+            "code_verifier" => transaction.verifier
+          })
+        else
+          {:error, :invalid_oauth_callback}
+        end
+
+      _ ->
+        {:error, :invalid_oauth_callback}
+    end
+  end
+
+  @doc "Obtains a new access token using a refresh token held by the host."
+  def refresh(%__MODULE__{} = oauth, client_id, refresh_token)
+      when is_binary(client_id) and is_binary(refresh_token) do
+    token_request(oauth, client_id, %{
+      "grant_type" => "refresh_token",
+      "refresh_token" => refresh_token
+    })
+  end
+
+  defp valid_callback_issuer?(oauth, nil), do: not oauth.require_issuer
+  defp valid_callback_issuer?(oauth, issuer), do: issuer == oauth.issuer
+
+  defp token_request(oauth, client_id, params) do
+    form =
+      params
+      |> Map.merge(%{"client_id" => client_id, "resource" => oauth.resource})
+      |> URI.encode_query()
+
+    headers = [
+      {"content-type", "application/x-www-form-urlencoded"},
+      {"accept", "application/json"}
+    ]
+
+    case HTTP.exchange(oauth.token, "POST", headers, form, :document, oauth.timeout) do
+      {:ok, 200, _headers, body} -> decode_tokens(body)
+      {:ok, status, _headers, _body} -> {:error, {:oauth_token_http, status}}
+      error -> error
+    end
+  end
+
+  defp decode_tokens(body) do
+    with {:ok, %{"token_type" => type, "access_token" => token} = credentials} <-
+           Jason.decode(body),
+         true <- is_binary(type) and String.downcase(type) == "bearer",
+         true <- is_binary(token) and token != "" do
+      {:ok, credentials}
+    else
+      _ -> {:error, :invalid_oauth_token}
+    end
+  end
+
+  defp challenge(endpoint, timeout) do
+    version = "2026-07-28"
+
+    headers = [
+      {"accept", "application/json, text/event-stream"},
+      {"content-type", "application/json"},
+      {"mcp-protocol-version", version},
+      {"mcp-method", "server/discover"}
+    ]
+
+    body =
+      Jason.encode!(%{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "server/discover",
+        "params" => %{
+          "_meta" => %{
+            "io.modelcontextprotocol/protocolVersion" => version,
+            "io.modelcontextprotocol/clientInfo" => %{"name" => "mcp_house", "version" => "0.1.0"},
+            "io.modelcontextprotocol/clientCapabilities" => %{}
+          }
+        }
+      })
+
+    case HTTP.exchange(endpoint, "POST", headers, body, :headers_only, timeout) do
+      {:ok, status, headers} when status in [401, 403] ->
+        {:ok, Enum.filter(headers, fn {name, _} -> name == "www-authenticate" end)}
+
+      {:ok, _status, _headers} ->
+        {:ok, []}
+
+      error ->
+        error
+    end
+  end
+
+  defp protected_metadata(endpoint, challenge, timeout) do
+    path = if(endpoint.path in [nil, "/"], do: "", else: endpoint.path)
+    well_known = "/.well-known/oauth-protected-resource"
+
+    locations = [
+      {%{endpoint | path: well_known <> path}, endpoint},
+      {%{endpoint | path: well_known, query: nil}, %{endpoint | path: "/", query: nil}}
+    ]
+
+    with {:ok, locations} <-
+           metadata_locations(
+             challenge_field(challenge, "resource_metadata"),
+             endpoint,
+             locations
+           ),
+         {:ok, %{"resource" => resource} = metadata, expected} <-
+           fetch_metadata(locations, timeout),
+         {:ok, audience} <- secure_uri(resource),
+         true <- same_resource?(audience, expected) do
+      {:ok, metadata}
+    else
+      {:ok, _metadata, _expected} -> {:error, :oauth_resource_mismatch}
+      false -> {:error, :oauth_resource_mismatch}
+      error -> error
+    end
+  end
+
+  defp metadata_locations(nil, _endpoint, locations),
+    do: {:ok, Enum.uniq_by(locations, &elem(&1, 0))}
+
+  defp metadata_locations(challenge_url, endpoint, locations) do
+    with {:ok, uri} <- secure_uri(challenge_url),
+         :ok <- same_origin(uri, endpoint) do
+      {:ok, Enum.uniq_by([{uri, endpoint} | locations], &elem(&1, 0))}
+    end
+  end
+
+  defp same_resource?(left, right) do
+    same_origin(left, right) == :ok and left.query == right.query and
+      resource_path(left) == resource_path(right)
+  end
+
+  defp resource_path(uri), do: uri.path || "/"
+
+  defp verify_issuer(%{"authorization_servers" => issuers}, expected) when is_list(issuers) do
+    if expected in issuers, do: :ok, else: {:error, :oauth_issuer_mismatch}
+  end
+
+  defp verify_issuer(_metadata, _issuer), do: {:error, :oauth_issuer_mismatch}
+
+  defp authorization_metadata(issuer, issuer_string, timeout) do
+    path = String.trim_trailing(issuer.path || "", "/")
+
+    urls = [
+      %{issuer | path: "/.well-known/oauth-authorization-server" <> path},
+      %{issuer | path: "/.well-known/openid-configuration" <> path},
+      %{issuer | path: path <> "/.well-known/openid-configuration"}
+    ]
+
+    candidates = Enum.map(urls, &{&1, issuer})
+
+    with {:ok, %{"issuer" => ^issuer_string} = metadata, _expected} <-
+           fetch_metadata(candidates, timeout),
+         {:ok, authorize} <- secure_uri(metadata["authorization_endpoint"]),
+         {:ok, token} <- secure_uri(metadata["token_endpoint"]),
+         :ok <- issuer_endpoint(authorize, issuer),
+         :ok <- issuer_endpoint(token, issuer),
+         true <-
+           is_list(metadata["code_challenge_methods_supported"]) and
+             "S256" in metadata["code_challenge_methods_supported"] do
+      {:ok,
+       %__MODULE__{
+         issuer: issuer_string,
+         authorize: authorize,
+         token: token,
+         timeout: timeout,
+         require_issuer: metadata["authorization_response_iss_parameter_supported"] == true
+       }}
+    else
+      {:ok, _unbound, _expected} -> {:error, :oauth_issuer_mismatch}
+      false -> {:error, :oauth_pkce_unavailable}
+      error -> error
+    end
+  end
+
+  defp fetch_metadata([], _timeout), do: {:error, :oauth_metadata_unavailable}
+
+  defp fetch_metadata([{endpoint, expected} | rest], timeout) do
+    case HTTP.exchange(endpoint, "GET", [{"accept", "application/json"}], nil, :document, timeout) do
+      {:ok, 200, _headers, body} ->
+        case Jason.decode(body) do
+          {:ok, metadata} when is_map(metadata) -> {:ok, metadata, expected}
+          _ -> {:error, :invalid_oauth_metadata}
+        end
+
+      {:ok, status, _headers, _body} when status in [404, 405] ->
+        fetch_metadata(rest, timeout)
+
+      {:ok, status, _headers, _body} ->
+        {:error, {:oauth_metadata_http, status}}
+
+      error ->
+        error
+    end
+  end
+
+  defp challenge_field(headers, field) do
+    pattern = Regex.compile!("^" <> field <> ~S/\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s,]+))$/, "i")
+
+    Enum.find_value(headers, fn {_header, value} ->
+      value
+      |> bearer_parameters()
+      |> Enum.find_value(&challenge_parameter(&1, pattern))
+    end)
+  end
+
+  defp bearer_parameters(value) do
+    ~r/(?:[^",]|"(?:\\.|[^"\\])*")+/
+    |> Regex.scan(value)
+    |> Enum.reduce({false, []}, fn [part], state ->
+      collect_bearer(String.trim(part), state)
+    end)
+    |> elem(1)
+    |> Enum.reverse()
+  end
+
+  defp collect_bearer(part, {bearer?, parameters}) do
+    cond do
+      Regex.match?(~r/\ABearer\s+[^=\s]/i, part) ->
+        {true, [Regex.replace(~r/\ABearer\s+/i, part, "") | parameters]}
+
+      Regex.match?(~r/\A[^=\s]+\s+[^=\s]/, part) ->
+        {false, parameters}
+
+      bearer? ->
+        {true, [part | parameters]}
+
+      true ->
+        {false, parameters}
+    end
+  end
+
+  defp challenge_parameter(parameter, pattern) do
+    case Regex.run(pattern, parameter) do
+      [_, "", unquoted] -> unquoted
+      [_, quoted] -> Regex.replace(~r/\\(.)/, quoted, "\\1")
+      _ -> nil
+    end
+  end
+
+  defp metadata_scope(%{"scopes_supported" => scopes}) when is_list(scopes) do
+    if Enum.all?(scopes, &is_binary/1), do: Enum.join(scopes, " ")
+  end
+
+  defp metadata_scope(_metadata), do: nil
+
+  @doc false
+  def secure_endpoint?(%URI{scheme: "https"}), do: true
+
+  def secure_endpoint?(%URI{scheme: "http", host: host}) when host in ["127.0.0.1", "::1"],
+    do: true
+
+  def secure_endpoint?(_uri), do: false
+
+  defp secure_uri(value) when is_binary(value) do
+    with {:ok, %URI{host: host, userinfo: nil, fragment: nil} = uri}
+         when is_binary(host) and host != "" <- URI.new(value),
+         true <- secure_endpoint?(uri) do
+      {:ok, uri}
+    else
+      _ -> {:error, :invalid_oauth_url}
+    end
+  end
+
+  defp secure_uri(_value), do: {:error, :invalid_oauth_url}
+
+  defp issuer_endpoint(%URI{scheme: "https"}, %URI{scheme: "https"}), do: :ok
+  defp issuer_endpoint(endpoint, issuer), do: same_origin(endpoint, issuer)
+
+  defp same_origin(%URI{scheme: scheme, host: host, port: port}, %URI{
+         scheme: scheme,
+         host: host,
+         port: port
+       }),
+       do: :ok
+
+  defp same_origin(_left, _right), do: {:error, :oauth_origin_mismatch}
+
+  defp random_value, do: 32 |> :crypto.strong_rand_bytes() |> base64()
+  defp base64(bytes), do: Base.url_encode64(bytes, padding: false)
+end

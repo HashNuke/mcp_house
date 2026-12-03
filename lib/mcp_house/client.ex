@@ -9,6 +9,7 @@ defmodule McpHouse.Client do
   require Logger
 
   alias McpHouse.Client.HTTP
+  alias McpHouse.Client.OAuth
   alias McpHouse.Client.Stdio
   alias McpHouse.Client.ToolHeaders
 
@@ -17,6 +18,7 @@ defmodule McpHouse.Client do
   @max_tool_pages 64
   @meta_prefix "io.modelcontextprotocol/"
 
+  @derive {Inspect, except: [:bearer_token]}
   @enforce_keys [:endpoint, :timeout, :client_info]
   defstruct [
     :endpoint,
@@ -25,7 +27,8 @@ defmodule McpHouse.Client do
     :protocol_version,
     :server_info,
     :capabilities,
-    :session_id
+    :session_id,
+    :bearer_token
   ]
 
   @doc """
@@ -38,6 +41,9 @@ defmodule McpHouse.Client do
   The default `:protocol_version` is `:auto`, which probes 2026-07-28 first.
   Pass a revision string to require that revision. Passing `"2025-11-25"`
   starts with the initialization handshake.
+
+  For a protected HTTP endpoint, pass a token or zero-arity token provider
+  as :bearer_token. A provider supplies the current token on each request.
   """
   def connect(url, opts \\ []) when is_binary(url) do
     with {:ok, endpoint} <- parse_endpoint(url) do
@@ -78,7 +84,9 @@ defmodule McpHouse.Client do
     %__MODULE__{
       endpoint: endpoint,
       timeout: Keyword.get(opts, :timeout, 30_000),
-      client_info: Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"})
+      client_info:
+        Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"}),
+      bearer_token: Keyword.get(opts, :bearer_token)
     }
   end
 
@@ -287,14 +295,7 @@ defmodule McpHouse.Client do
   def close(%__MODULE__{session_id: nil}), do: :ok
 
   def close(%__MODULE__{} = client) do
-    HTTP.exchange(
-      client.endpoint,
-      "DELETE",
-      session_headers(client),
-      nil,
-      :delete,
-      client.timeout
-    )
+    http_exchange(client, "DELETE", session_headers(client), nil, :delete)
   end
 
   defp connect_revision(client, :auto) do
@@ -451,5 +452,34 @@ defmodule McpHouse.Client do
     do: Stdio.exchange(transport, body, response, client.timeout)
 
   defp exchange(client, headers, body, response),
-    do: HTTP.exchange(client.endpoint, "POST", headers, body, response, client.timeout)
+    do: http_exchange(client, "POST", headers, body, response)
+
+  defp http_exchange(client, method, headers, body, response) do
+    with {:ok, auth_headers} <- bearer_headers(client) do
+      HTTP.exchange(
+        client.endpoint,
+        method,
+        headers ++ auth_headers,
+        body,
+        response,
+        client.timeout
+      )
+    end
+  end
+
+  defp bearer_headers(%{bearer_token: nil}), do: {:ok, []}
+
+  defp bearer_headers(%{bearer_token: token, endpoint: endpoint}) do
+    if OAuth.secure_endpoint?(endpoint) do
+      value = if is_function(token, 0), do: token.(), else: token
+
+      if is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9._~+\/-]+=*\z/, value) do
+        {:ok, [{"authorization", "Bearer " <> value}]}
+      else
+        {:error, :invalid_bearer_token}
+      end
+    else
+      {:error, :insecure_authorization_endpoint}
+    end
+  end
 end

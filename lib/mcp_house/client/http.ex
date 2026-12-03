@@ -85,6 +85,12 @@ defmodule McpHouse.Client.HTTP do
        when status in 200..299 or status in [404, 405],
        do: :ok
 
+  defp handle_event({:headers, ref, headers}, ref, :headers_only, %{status: status}),
+    do: {:ok, status, headers}
+
+  defp handle_event({:headers, ref, headers}, ref, :document, state),
+    do: {:more, %{state | headers: headers, mode: :document}}
+
   defp handle_event({:headers, ref, headers}, ref, _id, %{mode: nil} = state) do
     {_, content_type} = List.keyfind(headers, "content-type", 0, {nil, ""})
 
@@ -108,6 +114,9 @@ defmodule McpHouse.Client.HTTP do
 
   defp handle_event({:data, ref, data}, ref, _id, state),
     do: {:more, %{state | buffer: state.buffer <> data}}
+
+  defp handle_event({:done, ref}, ref, :document, state),
+    do: {:ok, state.status, state.headers, state.buffer}
 
   defp handle_event({:done, ref}, ref, _id, %{mode: :sse}),
     do: {:error, :incomplete_stream}
