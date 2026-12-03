@@ -177,6 +177,30 @@ The host app presents the URL and sends the callback parameters to
 to obtain a replacement token. Discovery accepts resource metadata URLs on
 the MCP endpoint's origin and uses HTTPS for remote endpoints.
 
+For a hosted HTTP client, pass `network_policy: []` to require verified
+HTTPS and public destination addresses. Use `allow_endpoint:` to approve the
+endpoint URI before DNS resolution. A custom resolver can return IPv4
+and IPv6 tuples. McpHouse validates the results before connecting and
+preserves the original hostname for TLS and HTTP. Supply an
+`allow_address: fn endpoint, address -> ... end` policy when the host needs
+to allow specific private addresses. Pass the same policy to OAuth discovery
+to cover its metadata and token requests.
+
+Use `headers:` for static custom headers and `request_headers:` for a unary
+provider that returns `{:ok, headers}` or `{:error, reason}`. The provider
+can return a saved OAuth header set. Use `admit:` to recheck permission
+immediately before each request is written. Both callbacks receive the
+endpoint, HTTP method, RPC method, session ID, monotonic deadline, and
+request purpose. For retirement traffic, supply a separate `cleanup_headers:`
+provider that grants use of existing credentials. This covers session DELETE,
+legacy cancellation, and unsubscribe, including recovery of a cleanup response.
+
+The HTTP `:timeout` applies to the whole operation, including SSE recovery.
+Set `:limits` to tune setup, cleanup, and listener idle timeouts and the
+request, response, SSE frame, and aggregate SSE stream byte limits. The client
+accepts identity encoding. See `McpHouse.Client.connect/2` for option names and
+defaults.
+
 ## Progress, subscriptions, and elicitation
 
 Pass `on_progress: fn params -> ... end` to `call_tool/4`. Use
@@ -184,6 +208,13 @@ Pass `on_progress: fn params -> ... end` to `call_tool/4`. Use
 continue other work. `await/2` collects its result and `cancel/1` stops it.
 On a resumable `2025-11-25` SSE response, the client resumes by event ID
 without resending the tool call.
+
+Set `submission_errors: true` on an HTTP tool call to receive
+`{:error, {category, reason}}`. The categories are `:not_submitted` when the
+client stopped before attempting a write, `:remote_error` for a correlated
+JSON-RPC error, and `:outcome_unknown` when a write may have reached the server.
+The same option applies to the terminal result returned by `await/2` after
+cancellation.
 
 Use `Client.subscribe/4` for HTTP change events. Pass a filter such as
 `%{"toolsListChanged" => true}` and an event callback. The `:on_ready`

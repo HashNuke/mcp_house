@@ -46,7 +46,8 @@ defmodule McpHouse.Client do
     :on_elicitation,
     :input_max_rounds,
     :admit,
-    :submission
+    :submission,
+    :wire_attempt
   ]
 
   @doc """
@@ -82,7 +83,8 @@ defmodule McpHouse.Client do
   retirement requires this grant.
 
   Pass a :network_policy keyword list to require verified HTTPS and public
-  addresses. An optional unary :resolver returns {:ok, addresses} with IPv4
+  addresses. Pass :allow_endpoint to check the endpoint URI before resolution.
+  An optional unary :resolver returns {:ok, addresses} with IPv4
   or IPv6 tuples. Every returned address must pass the policy before dialing.
   Supply a binary :allow_address callback (endpoint URI and address) to define
   the permitted HTTPS addresses. These callbacks run in a worker process
@@ -269,13 +271,19 @@ defmodule McpHouse.Client do
   looks up the current definition and retries once if the headers changed.
 
   On HTTP, set :submission_errors to true to classify failures as
-  :not_submitted, :remote_error, or :outcome_unknown. Pass :timeout to
-  override the operation timeout for this call.
+  :not_submitted, :remote_error, or :outcome_unknown in an
+  {:error, {category, reason}} tuple. Pass :timeout to override the
+  operation timeout for this call.
   """
   def call_tool(%__MODULE__{} = client, tool, arguments, opts \\ []) when is_map(arguments) do
-    with {:ok, client} <- tool_deadline(client, opts) do
-      run_tool_call(client, tool, arguments, opts)
-    end
+    submission = client.submission || new_submission(client, opts)
+
+    result =
+      with {:ok, client} <- tool_deadline(client, opts) do
+        run_tool_call(%{client | submission: submission}, tool, arguments, opts)
+      end
+
+    classify_submission(result, submission)
   end
 
   defp tool_deadline(%{endpoint: %URI{}} = client, opts) do
@@ -290,17 +298,13 @@ defmodule McpHouse.Client do
   defp run_tool_call(client, tool, arguments, opts) do
     {name, schema} = tool_definition(tool)
     {meta, notify} = progress_options(opts)
-    submission = new_submission(client, opts)
-    client = %{client | on_notification: notify, submission: submission}
+    client = %{client | on_notification: notify}
 
-    result =
-      if client.protocol_version == @revision and is_struct(client.endpoint, URI) do
-        call_modern_tool(client, name, schema, arguments, meta)
-      else
-        send_tool_call(client, name, arguments, [], meta)
-      end
-
-    classify_submission(result, submission)
+    if client.protocol_version == @revision and is_struct(client.endpoint, URI) do
+      call_modern_tool(client, name, schema, arguments, meta)
+    else
+      send_tool_call(client, name, arguments, [], meta)
+    end
   end
 
   defp new_submission(%{endpoint: %URI{}}, opts) do
@@ -309,9 +313,9 @@ defmodule McpHouse.Client do
 
   defp new_submission(_client, _opts), do: nil
 
-  defp classify_submission({:error, {:rpc, _error} = reason}, submission)
+  defp classify_submission({:error, {:correlated_rpc, error}}, submission)
        when not is_nil(submission),
-       do: {:error, {:remote_error, reason}}
+       do: {:error, {:remote_error, {:rpc, error}}}
 
   defp classify_submission({:error, reason}, submission) when not is_nil(submission) do
     category = if :atomics.get(submission, 1) == 0, do: :not_submitted, else: :outcome_unknown
@@ -476,16 +480,50 @@ defmodule McpHouse.Client do
   Use a token string when the credential only lives in the initiating process.
   """
   def start_tool_call(%__MODULE__{} = client, tool, arguments, opts \\ []) do
-    client = %{client | request_id: System.unique_integer([:positive])}
+    submission = new_submission(client, opts)
+
+    client = %{
+      client
+      | request_id: System.unique_integer([:positive]),
+        submission: submission,
+        wire_attempt: new_wire_attempt(client)
+    }
+
     dispatch_order = if match?({:stdio, _}, client.endpoint), do: :serialized, else: :async
 
     Operation.start(
       fn dispatched ->
         call_tool(%{client | on_dispatched: dispatched}, tool, arguments, opts)
       end,
-      fn id -> notify_cancelled(%{client | request_id: id}) end,
-      dispatch_order
+      &cancel_attempt(client, &1),
+      dispatch_order,
+      cancellation_result(submission)
     )
+  end
+
+  defp new_wire_attempt(%{protocol_version: @handshake_revision, endpoint: %URI{}}),
+    do: :atomics.new(1, [])
+
+  defp new_wire_attempt(_client), do: nil
+
+  defp cancel_attempt(%{wire_attempt: attempt} = client, nil) when not is_nil(attempt) do
+    case :atomics.get(attempt, 1) do
+      0 -> :ok
+      id -> cancel_attempt(client, id)
+    end
+  end
+
+  defp cancel_attempt(_client, nil), do: :ok
+  defp cancel_attempt(client, id), do: notify_cancelled(%{client | request_id: id})
+
+  defp cancellation_result(nil), do: nil
+
+  defp cancellation_result(submission) do
+    fn
+      {:error, :cancelled} = error -> classify_submission(error, submission)
+      {:error, {:operation_exit, _reason}} = error -> classify_submission(error, submission)
+      result -> result
+    end
   end
 
   @doc "Waits for an operation. A wait timeout leaves it running."
@@ -570,11 +608,17 @@ defmodule McpHouse.Client do
          false <- Map.new(headers) == Map.new(previous_headers) do
       %{client | request_id: nil}
       |> send_tool_call(name, Jason.Fragment.new(json), headers, meta)
-      |> rpc_error()
+      |> tool_rpc_error(client)
     else
-      _ -> {:error, {:rpc, error}}
+      _ -> tool_rpc_error({:error, {:http_header_mismatch, error}}, client)
     end
   end
+
+  defp tool_rpc_error({:error, {:http_header_mismatch, error}}, %{submission: submission})
+       when not is_nil(submission),
+       do: {:error, {:correlated_rpc, error}}
+
+  defp tool_rpc_error(result, _client), do: rpc_error(result)
 
   defp rpc_error({:error, {:http_header_mismatch, error}}), do: {:error, {:rpc, error}}
   defp rpc_error(result), do: result
@@ -769,7 +813,7 @@ defmodule McpHouse.Client do
           resolve_input(client, method, params, headers, result, rounds - 1, delay)
 
         error ->
-          rpc_error(error)
+          tool_rpc_error(error, client)
       end
     end
   end
@@ -823,13 +867,15 @@ defmodule McpHouse.Client do
     envelope = if response == :notification, do: envelope, else: Map.put(envelope, "id", response)
 
     with {:ok, body} <- Jason.encode(envelope) do
-      result = exchange(client, method, headers, body, response)
-
-      if method == "tools/call" and client.protocol_version == @revision,
-        do: result,
-        else: rpc_error(result)
+      client
+      |> exchange(method, headers, body, response)
+      |> finish_post(client, method)
     end
   end
+
+  defp finish_post(result, %{protocol_version: @revision}, "tools/call"), do: result
+  defp finish_post(result, client, "tools/call"), do: tool_rpc_error(result, client)
+  defp finish_post(result, _client, _method), do: rpc_error(result)
 
   defp request_id(%{request_id: id}, "tools/call") when is_integer(id), do: id
   defp request_id(_client, _method), do: System.unique_integer([:positive])
@@ -892,6 +938,7 @@ defmodule McpHouse.Client do
       admit: client.admit,
       request_context: %{rpc_method: rpc_method, session_id: client.session_id, purpose: purpose},
       submission: if(rpc_method == "tools/call", do: client.submission),
+      wire_attempt: if(rpc_method == "tools/call", do: client.wire_attempt),
       on_notification: client.on_notification,
       on_request: server_request_handler(client),
       on_dispatched: client.on_dispatched,
