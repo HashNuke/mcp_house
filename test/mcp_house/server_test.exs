@@ -15,6 +15,8 @@ defmodule McpHouse.ServerTest do
 
       case args["text"] do
         "fail" -> {:error, "Unavailable"}
+        "data" -> {:ok, %{"tenant_key" => "demo"}}
+        "denied" -> {:error, %{"error" => %{"code" => "denied"}}}
         "bytes" -> {:ok, <<255>>}
         "raise" -> raise "private detail"
         text -> {:ok, text}
@@ -199,6 +201,24 @@ defmodule McpHouse.ServerTest do
       response = Server.call(%{conn | req_headers: call("hi").req_headers}, opts)
       assert response.status == 400
       assert {:ok, "", _} = read_body(response)
+    end
+  end
+
+  test "structured success and tool errors include the same JSON as text", %{opts: opts} do
+    for {arg, failed, data} <- [
+          {"data", false, %{"tenant_key" => "demo"}},
+          {"denied", true, %{"error" => %{"code" => "denied"}}}
+        ] do
+      assert {200,
+              %{
+                "result" => %{
+                  "isError" => ^failed,
+                  "content" => [%{"text" => text}],
+                  "structuredContent" => ^data
+                }
+              }} = result(call(arg), opts)
+
+      assert Jason.decode!(text) == data
     end
   end
 end

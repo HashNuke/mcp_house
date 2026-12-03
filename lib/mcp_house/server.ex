@@ -6,7 +6,8 @@ defmodule McpHouse.Server do
   supplies `:name`, `:description`, a string-keyed JSON `:input_schema`,
   and a two-argument `:handler`. The handler receives validated arguments
   and the connection (including host authentication assigns), and returns
-  `{:ok, text}` or `{:error, user_facing_text}`.
+  `{:ok, value}` or `{:error, value}`. Supply UTF-8 text or a JSON object.
+  Objects appear in both structuredContent and text content.
 
   Hosts own authentication and listener supervision. Set `:allowed_origins`
   to the exact browser origins permitted to call the endpoint. Requests
@@ -58,19 +59,20 @@ defmodule McpHouse.Server do
   end
 
   defp serve(conn, opts, body) do
-    with {:ok, id, method, params} <- Transport.request(conn, body) do
-      case dispatch(method, params, conn, opts) do
-        {:ok, result} ->
-          json(conn, 200, %{
-            jsonrpc: "2.0",
-            id: id,
-            result: Map.merge(result, %{resultType: "complete", _meta: %{@info => opts.info}})
-          })
+    case Transport.request(conn, body) do
+      {:ok, id, method, params} ->
+        case dispatch(method, params, conn, opts) do
+          {:ok, result} ->
+            json(conn, 200, %{
+              jsonrpc: "2.0",
+              id: id,
+              result: Map.merge(result, %{resultType: "complete", _meta: %{@info => opts.info}})
+            })
 
-        {:error, status, code, msg} ->
-          error(conn, id, status, code, msg)
-      end
-    else
+          {:error, status, code, msg} ->
+            error(conn, id, status, code, msg)
+        end
+
       {:sent, conn} ->
         conn
 
@@ -124,14 +126,34 @@ defmodule McpHouse.Server do
 
   defp invoke(handler, args, conn) do
     case handler.(args, conn) do
-      {:ok, text} when is_binary(text) -> tool_result(text, false)
-      {:error, text} when is_binary(text) -> tool_result(text, true)
-      _ -> internal_error()
+      {:ok, text} when is_binary(text) ->
+        tool_result(text, false)
+
+      {:error, text} when is_binary(text) ->
+        tool_result(text, true)
+
+      {status, object}
+      when status in [:ok, :error] and is_map(object) and not is_struct(object) ->
+        structured_result(object, status == :error)
+
+      _ ->
+        internal_error()
     end
   rescue
     _ -> internal_error()
   catch
     _, _ -> internal_error()
+  end
+
+  defp structured_result(object, failed) do
+    case Jason.encode(object) do
+      {:ok, text} ->
+        {:ok,
+         %{structuredContent: object, content: [%{type: "text", text: text}], isError: failed}}
+
+      {:error, _} ->
+        internal_error()
+    end
   end
 
   defp invalid_params, do: {:error, 400, -32_602, "Invalid request parameters"}
