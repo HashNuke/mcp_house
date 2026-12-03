@@ -8,9 +8,9 @@ defmodule McpHouse.Client do
 
   require Logger
 
+  alias McpHouse.Client.Credentials
   alias McpHouse.Client.Elicitation
   alias McpHouse.Client.HTTP
-  alias McpHouse.Client.OAuth
   alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
   alias McpHouse.Client.Subscription
@@ -21,7 +21,7 @@ defmodule McpHouse.Client do
   @max_tool_pages 64
   @meta_prefix "io.modelcontextprotocol/"
 
-  @derive {Inspect, except: [:bearer_token]}
+  @derive {Inspect, except: [:bearer_token, :credentials, :session_id]}
   @enforce_keys [:endpoint, :timeout, :client_info]
   defstruct [
     :endpoint,
@@ -32,6 +32,7 @@ defmodule McpHouse.Client do
     :capabilities,
     :session_id,
     :bearer_token,
+    :credentials,
     :network_policy,
     :request_id,
     :on_notification,
@@ -57,6 +58,14 @@ defmodule McpHouse.Client do
 
   For a protected HTTP endpoint, pass a token or zero-arity token provider
   as :bearer_token. A provider supplies the current token on each request.
+  Supply static custom :headers or a unary :request_headers provider returning
+  {:ok, headers} or {:error, reason}, where reason is an atom. The client
+  validates header names and values and scopes them to the configured endpoint.
+  Set :header_max_bytes to change the combined credential header limit (8192
+  by default). A :cleanup_headers provider separately authorizes retirement
+  requests with a complete set of existing headers. Use a saved snapshot in
+  this provider so it can retire a session without renewing its credentials.
+  When using scoped headers or admission, retirement requires this grant.
 
   Pass a :network_policy keyword list to require verified HTTPS and public
   addresses. An optional unary :resolver returns {:ok, addresses} with IPv4
@@ -73,7 +82,9 @@ defmodule McpHouse.Client do
 
   Set :admit to a function receiving the HTTP request context immediately
   before the write. Return :ok or {:error, reason}, where reason is an atom.
-  The context includes the endpoint, HTTP and RPC methods, and session ID.
+  The context includes the endpoint, HTTP and RPC methods, session ID, and
+  purpose (:operation, :resume, or :cleanup). Header and admission callbacks
+  run in worker processes. Retirement uses :cleanup_headers for admission.
   """
   def connect(url, opts \\ []) when is_binary(url) do
     with {:ok, endpoint} <- parse_endpoint(url) do
@@ -126,6 +137,7 @@ defmodule McpHouse.Client do
       client_info:
         Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"}),
       bearer_token: Keyword.get(opts, :bearer_token),
+      credentials: Credentials.new(opts),
       network_policy: Keyword.get(opts, :network_policy),
       connection_ref: make_ref(),
       on_elicitation: Keyword.get(opts, :on_elicitation),
@@ -589,33 +601,43 @@ defmodule McpHouse.Client do
       "capabilities" => Elicitation.capabilities(client.on_elicitation)
     }
 
-    with {:ok, result, headers} <- post(client, "initialize", params, []),
-         {:ok, client} <- accept_initialization(client, result, headers),
-         :ok <- post(client, "notifications/initialized", %{}, [], :notification) do
-      {:ok, client}
+    case post(client, "initialize", params, []) do
+      {:ok, result, headers} ->
+        finish_initialization(%{client | session_id: HTTP.session_id(headers)}, result)
+
+      {:error, {:initialize_failed, reason, session_id}} ->
+        close(%{client | session_id: session_id})
+        {:error, reason}
+
+      error ->
+        error
     end
   end
 
-  defp accept_initialization(
-         client,
-         %{"protocolVersion" => @handshake_revision} = result,
-         headers
-       ) do
-    session_id = List.keyfind(headers, "mcp-session-id", 0, {nil, nil}) |> elem(1)
+  defp finish_initialization(client, result) do
+    with {:ok, client} <- accept_initialization(client, result),
+         :ok <- post(client, "notifications/initialized", %{}, [], :notification) do
+      {:ok, client}
+    else
+      error ->
+        if is_struct(client.endpoint, URI) and client.session_id, do: close(client)
+        error
+    end
+  end
 
+  defp accept_initialization(client, %{"protocolVersion" => @handshake_revision} = result) do
     {:ok,
      %{
        client
        | server_info: result["serverInfo"],
-         capabilities: result["capabilities"],
-         session_id: session_id
+         capabilities: result["capabilities"]
      }}
   end
 
-  defp accept_initialization(_client, %{"protocolVersion" => version}, _headers),
+  defp accept_initialization(_client, %{"protocolVersion" => version}),
     do: {:error, {:unsupported_protocol_version, [version]}}
 
-  defp accept_initialization(_client, _result, _headers),
+  defp accept_initialization(_client, _result),
     do: {:error, :invalid_initialize_response}
 
   defp parse_endpoint(url) do
@@ -761,7 +783,7 @@ defmodule McpHouse.Client do
   defp exchange(client, rpc_method, headers, body, response),
     do: http_exchange(client, "POST", headers, body, response, rpc_method)
 
-  defp server_request_handler(%{protocol_version: @handshake_revision} = client) do
+  defp server_request_handler(%{protocol_version: @handshake_revision} = client, purpose) do
     fn request ->
       headers = [
         {"accept", "application/json, text/event-stream"},
@@ -769,23 +791,28 @@ defmodule McpHouse.Client do
       ]
 
       with {:ok, body} <- Elicitation.encode_legacy_reply(request, client.on_elicitation) do
-        http_exchange(client, "POST", headers, body, :notification)
+        http_exchange(client, "POST", headers, body, :notification, request["method"], purpose)
       end
     end
   end
 
-  defp server_request_handler(_client), do: nil
+  defp server_request_handler(_client, _purpose), do: nil
 
-  defp http_exchange(client, method, headers, body, response, rpc_method \\ nil) do
+  defp http_exchange(client, method, headers, body, response, rpc_method \\ nil, purpose \\ nil) do
+    purpose = purpose || purpose(method, rpc_method)
+
     opts = [
-      authorize: fn -> bearer_headers(client) end,
+      authorize: fn context, wire, deadline ->
+        Credentials.headers(client.credentials, client.bearer_token, context, wire, deadline)
+      end,
       network_policy: client.network_policy,
       admit: client.admit,
-      request_context: %{rpc_method: rpc_method, session_id: client.session_id},
+      request_context: %{rpc_method: rpc_method, session_id: client.session_id, purpose: purpose},
       submission: if(rpc_method == "tools/call", do: client.submission),
       on_notification: client.on_notification,
-      on_request: server_request_handler(client),
+      on_request: server_request_handler(client, purpose),
       on_dispatched: client.on_dispatched,
+      capture_initialize: rpc_method == "initialize",
       resume:
         method == "POST" and is_integer(response) and
           client.protocol_version == @handshake_revision
@@ -802,19 +829,10 @@ defmodule McpHouse.Client do
     )
   end
 
-  defp bearer_headers(%{bearer_token: nil}), do: {:ok, []}
+  defp purpose("DELETE", _rpc), do: :cleanup
 
-  defp bearer_headers(%{bearer_token: token, endpoint: endpoint}) do
-    if OAuth.secure_endpoint?(endpoint) do
-      value = if is_function(token, 0), do: token.(), else: token
+  defp purpose(_method, rpc) when rpc in ["resources/unsubscribe", "notifications/cancelled"],
+    do: :cleanup
 
-      if is_binary(value) and Regex.match?(~r/\A[A-Za-z0-9._~+\/-]+=*\z/, value) do
-        {:ok, [{"authorization", "Bearer " <> value}]}
-      else
-        {:error, :invalid_bearer_token}
-      end
-    else
-      {:error, :insecure_authorization_endpoint}
-    end
-  end
+  defp purpose(_method, _rpc), do: :operation
 end
