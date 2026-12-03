@@ -10,6 +10,7 @@ defmodule McpHouse.Client do
 
   alias McpHouse.Client.HTTP
   alias McpHouse.Client.OAuth
+  alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
   alias McpHouse.Client.ToolHeaders
 
@@ -28,7 +29,10 @@ defmodule McpHouse.Client do
     :server_info,
     :capabilities,
     :session_id,
-    :bearer_token
+    :bearer_token,
+    :request_id,
+    :on_notification,
+    :on_dispatched
   ]
 
   @doc """
@@ -183,7 +187,8 @@ defmodule McpHouse.Client do
   """
   def call_tool(%__MODULE__{} = client, tool, arguments, opts \\ []) when is_map(arguments) do
     {name, schema} = tool_definition(tool)
-    meta = progress_meta(opts)
+    {meta, notify} = progress_options(opts)
+    client = %{client | on_notification: notify}
 
     if client.protocol_version == @revision and is_struct(client.endpoint, URI) do
       call_modern_tool(client, name, schema, arguments, meta)
@@ -207,17 +212,72 @@ defmodule McpHouse.Client do
     end
   end
 
+  @doc """
+  Starts a tool call. Use await/2 or cancel/1 to collect or stop it.
+
+  Callbacks and a bearer token provider must be callable from another process.
+  Use a token string when the credential only lives in the initiating process.
+  """
+  def start_tool_call(%__MODULE__{} = client, tool, arguments, opts \\ []) do
+    client = %{client | request_id: System.unique_integer([:positive])}
+    dispatch_order = if match?({:stdio, _}, client.endpoint), do: :serialized, else: :async
+
+    Operation.start(
+      fn dispatched ->
+        call_tool(%{client | on_dispatched: dispatched}, tool, arguments, opts)
+      end,
+      fn -> notify_cancelled(client) end,
+      dispatch_order
+    )
+  end
+
+  @doc "Waits for an operation. A wait timeout leaves it running."
+  defdelegate await(operation, timeout \\ 5_000), to: Operation
+
+  @doc "Cancels an operation and releases its stream."
+  defdelegate cancel(operation), to: Operation
+
+  defp notify_cancelled(%{protocol_version: @revision, endpoint: %URI{}}), do: :ok
+
+  defp notify_cancelled(client) do
+    method = "notifications/cancelled"
+    params = %{"requestId" => client.request_id}
+    {params, headers} = request_metadata(client, method, params, [], %{})
+    post(client, method, params, headers, :notification)
+  end
+
   defp tool_definition(name) when is_binary(name), do: {name, nil}
 
   defp tool_definition(%{"name" => name} = tool) when is_binary(name),
     do: {name, tool["inputSchema"]}
 
-  defp progress_meta(opts) do
-    case Keyword.fetch(opts, :progress_token) do
-      {:ok, token} -> %{"progressToken" => token}
-      :error -> %{}
+  defp progress_options(opts) do
+    callback = Keyword.get(opts, :on_progress)
+
+    token =
+      Keyword.get_lazy(opts, :progress_token, fn ->
+        is_function(callback, 1) && System.unique_integer([:positive])
+      end)
+
+    if is_binary(token) or is_integer(token) do
+      notify = if is_function(callback, 1), do: &report_progress(&1, token, callback)
+      {%{"progressToken" => token}, notify}
+    else
+      {%{}, nil}
     end
   end
+
+  defp report_progress(
+         %{
+           "method" => "notifications/progress",
+           "params" => %{"progressToken" => token} = params
+         },
+         token,
+         callback
+       ),
+       do: callback.(params)
+
+  defp report_progress(_message, _token, _callback), do: :ok
 
   defp valid_tool?(%{"name" => name} = tool) when is_binary(name) do
     case ToolHeaders.annotations(tool["inputSchema"]) do
@@ -251,7 +311,7 @@ defmodule McpHouse.Client do
     with {:ok, tool} <- find_tool(client, name, [], MapSet.new(), deadline),
          {:ok, headers} <- ToolHeaders.for_arguments(tool["inputSchema"], json),
          false <- Map.new(headers) == Map.new(previous_headers) do
-      client
+      %{client | request_id: nil}
       |> send_tool_call(name, Jason.Fragment.new(json), headers, meta)
       |> rpc_error()
     else
@@ -427,7 +487,7 @@ defmodule McpHouse.Client do
   end
 
   defp post(client, method, params, extra_headers, response \\ nil) do
-    response = response || System.unique_integer([:positive])
+    response = response || request_id(client, method)
 
     headers = [
       {"accept", "application/json, text/event-stream"},
@@ -448,23 +508,38 @@ defmodule McpHouse.Client do
     end
   end
 
+  defp request_id(%{request_id: id}, "tools/call") when is_integer(id), do: id
+  defp request_id(_client, _method), do: System.unique_integer([:positive])
+
   defp exchange(%{endpoint: {:stdio, transport}} = client, _headers, body, response),
-    do: Stdio.exchange(transport, body, response, client.timeout)
+    do:
+      Stdio.exchange(
+        transport,
+        body,
+        response,
+        client.timeout,
+        client.on_notification,
+        client.on_dispatched
+      )
 
   defp exchange(client, headers, body, response),
     do: http_exchange(client, "POST", headers, body, response)
 
   defp http_exchange(client, method, headers, body, response) do
-    with {:ok, auth_headers} <- bearer_headers(client) do
-      HTTP.exchange(
-        client.endpoint,
-        method,
-        headers ++ auth_headers,
-        body,
-        response,
-        client.timeout
-      )
-    end
+    HTTP.exchange(
+      client.endpoint,
+      method,
+      headers,
+      body,
+      response,
+      client.timeout,
+      authorize: fn -> bearer_headers(client) end,
+      on_notification: client.on_notification,
+      on_dispatched: client.on_dispatched,
+      resume:
+        method == "POST" and is_integer(response) and
+          client.protocol_version == @handshake_revision
+    )
   end
 
   defp bearer_headers(%{bearer_token: nil}), do: {:ok, []}

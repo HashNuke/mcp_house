@@ -10,11 +10,55 @@ defmodule McpHouse.Client.Stdio do
     end
   end
 
-  def exchange(server, body, response, timeout) do
-    GenServer.call(server, {:exchange, body, response, timeout}, :infinity)
-  catch
-    :exit, {:noproc, _call} -> {:error, :stdio_closed}
-    :exit, {:normal, _call} -> {:error, :stdio_closed}
+  def exchange(server, body, response, timeout, notify \\ nil, dispatched \\ nil) do
+    monitor = Process.monitor(server)
+    recipient = :erlang.alias()
+    token = if is_function(notify, 1), do: progress_token(body)
+
+    try do
+      request = {:exchange, body, response, timeout, recipient, token, dispatched}
+
+      case GenServer.call(server, request, :infinity) do
+        :pending -> receive_response(server, monitor, recipient, notify)
+        result -> result
+      end
+    catch
+      :exit, {:noproc, _call} -> {:error, :stdio_closed}
+      :exit, {:normal, _call} -> {:error, :stdio_closed}
+    after
+      :erlang.unalias(recipient)
+      Process.demonitor(monitor, [:flush])
+      flush_responses(recipient)
+    end
+  end
+
+  defp receive_response(server, monitor, recipient, notify) do
+    receive do
+      {^recipient, {:notification, message}} ->
+        notify.(message)
+        receive_response(server, monitor, recipient, notify)
+
+      {^recipient, {:response, result}} ->
+        result
+
+      {:DOWN, ^monitor, :process, ^server, _reason} ->
+        {:error, :stdio_closed}
+    end
+  end
+
+  defp flush_responses(recipient) do
+    receive do
+      {^recipient, _response} -> flush_responses(recipient)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp progress_token(body) do
+    case Jason.decode(body) do
+      {:ok, %{"params" => %{"_meta" => %{"progressToken" => token}}}} -> token
+      _ -> nil
+    end
   end
 
   def close(server) do
@@ -40,20 +84,30 @@ defmodule McpHouse.Client.Stdio do
   end
 
   @impl true
-  def handle_call({:exchange, body, response, timeout}, from, state) do
-    case :exec.send(state.child, body <> "\n") do
-      :ok when response == :notification ->
+  def handle_call(
+        {:exchange, body, response, timeout, recipient, token, dispatched},
+        {caller, _tag},
+        state
+      ) do
+    with true <- Process.alive?(caller),
+         :ok <- authorize_dispatch(dispatched),
+         :ok <- :exec.send(state.child, body <> "\n") do
+      if response == :notification do
         {:reply, :ok, state}
-
-      :ok ->
+      else
         timer = Process.send_after(self(), {:timeout, response}, timeout)
-        pending = Map.put(state.pending, response, {from, timer})
-        {:noreply, %{state | pending: pending}}
-
-      {:error, _reason} ->
-        {:reply, {:error, :stdio_closed}, state}
+        pending = Map.put(state.pending, response, {recipient, timer, token})
+        {:reply, :pending, %{state | pending: pending}}
+      end
+    else
+      :skip -> {:reply, {:error, :cancelled}, state}
+      false -> {:reply, {:error, :cancelled}, state}
+      {:error, _reason} -> {:reply, {:error, :stdio_closed}, state}
     end
   end
+
+  defp authorize_dispatch(nil), do: :ok
+  defp authorize_dispatch(dispatched), do: dispatched.()
 
   @impl true
   def handle_info({:stdout, os_pid, data}, %{os_pid: os_pid} = state) do
@@ -117,6 +171,15 @@ defmodule McpHouse.Client.Stdio do
       {:ok, %{"jsonrpc" => "2.0", "id" => id, "error" => error}} when is_map(error) ->
         reply(pending, id, {:error, {:rpc, error}})
 
+      {:ok,
+       %{"method" => "notifications/progress", "params" => %{"progressToken" => token}} = message}
+      when not is_nil(token) ->
+        for {_id, {recipient, _timer, ^token}} <- pending do
+          send(recipient, {recipient, {:notification, message}})
+        end
+
+        pending
+
       _ ->
         pending
     end
@@ -124,9 +187,9 @@ defmodule McpHouse.Client.Stdio do
 
   defp reply(pending, id, result) do
     case Map.pop(pending, id) do
-      {{from, timer}, remaining} ->
+      {{recipient, timer, _token}, remaining} ->
         Process.cancel_timer(timer)
-        GenServer.reply(from, result)
+        send(recipient, {recipient, {:response, result}})
         remaining
 
       {nil, remaining} ->

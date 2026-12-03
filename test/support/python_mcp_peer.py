@@ -5,10 +5,12 @@ import json
 import logging
 import socket
 import sys
+from pathlib import Path
 from importlib.metadata import version
 from typing import Annotated
 
 import uvicorn
+import mcp as sdk
 from mcp import Client
 import mcp.types as types
 from mcp.server.mcpserver import Context, MCPServer
@@ -82,6 +84,31 @@ async def routed_echo(
 
 
 @mcp.tool()
+async def poll_echo(ctx: Context) -> str:
+    await ctx.report_progress(1, 2, "before-close")
+    await ctx.close_sse_stream()
+    await ctx.report_progress(2, 2, "after-close")
+    return "resumed"
+
+
+@mcp.tool()
+async def slow(ctx: Context) -> str:
+    await ctx.report_progress(1, 2, "started")
+    try:
+        await asyncio.sleep(30)
+    except asyncio.CancelledError:
+        print(json.dumps({"slow_cancelled": True}), flush=True)
+        raise
+    return "unexpected completion"
+
+
+def legacy_event_store():
+    sys.path.insert(0, str(Path(sdk.__file__).resolve().parents[2] / "examples"))
+    from stories.sse_polling.event_store import InMemoryEventStore
+    return InMemoryEventStore()
+
+
+@mcp.tool()
 def fail() -> str:
     """Return a tool execution error."""
     raise ToolError("test tool failure")
@@ -94,7 +121,11 @@ async def progress(progress, total, message):
 async def main(mode: str, revision: str) -> None:
     assert version("mcp") == "2.3.0"
     modern = revision == REVISION
-    app = mcp.streamable_http_app(json_response=mode == "json")
+    app = mcp.streamable_http_app(
+        json_response=mode == "json",
+        event_store=legacy_event_store() if not modern and mode == "sse" else None,
+        retry_interval=0,
+    )
     exchange = []
     capturing = True
 

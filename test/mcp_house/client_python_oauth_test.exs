@@ -32,8 +32,8 @@ defmodule McpHouse.ClientPythonOAuthTest do
     assert {:ok, %{"access_token" => access, "refresh_token" => refresh}} =
              OAuth.exchange_code(transaction, response)
 
-    Process.put(:access_token, access)
-    provider = fn -> Process.get(:access_token) end
+    tokens = start_supervised!({Agent, fn -> access end})
+    provider = fn -> Agent.get(tokens, & &1) end
 
     for version <- ["2026-07-28", "2025-11-25"] do
       assert {:ok, client} =
@@ -42,13 +42,15 @@ defmodule McpHouse.ClientPythonOAuthTest do
       assert {:ok, %{"content" => [%{"text" => "protected"}]}} =
                Client.call_tool(client, "verify", %{"text" => "protected"})
 
+      operation = Client.start_tool_call(client, "verify", %{"text" => "async protected"})
+      assert {:ok, %{"content" => [%{"text" => "async protected"}]}} = Client.await(operation)
       assert :ok = Client.close(client)
     end
 
     assert {:ok, %{"access_token" => refreshed}} = OAuth.refresh(oauth, "test-client", refresh)
     assert {:error, {:http, 401}} = Client.connect(resource, bearer_token: access)
 
-    Process.put(:access_token, refreshed)
+    Agent.update(tokens, fn _old -> refreshed end)
     assert {:ok, client} = Client.connect(resource, bearer_token: provider)
     assert {:ok, %{"tools" => [%{"name" => "verify"}]}} = Client.list_tools(client)
   end

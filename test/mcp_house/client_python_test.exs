@@ -49,6 +49,33 @@ defmodule McpHouse.ClientPythonTest do
     end
   end
 
+  for revision <- ["2026-07-28", "2025-11-25"] do
+    @tag revision: revision
+    test "delivers progress and cancels an active reference tool with #{revision}", %{
+      revision: revision
+    } do
+      {port, %{"url" => url}} = start_peer("sse", revision)
+      assert {:ok, client} = Client.connect(url)
+      owner = self()
+      progress = &send(owner, {:progress, &1["message"]})
+
+      if revision == "2025-11-25" do
+        assert {:ok, %{"content" => [%{"text" => "resumed"}]}} =
+                 Client.call_tool(client, "poll_echo", %{}, on_progress: progress)
+
+        assert_received {:progress, "before-close"}
+        assert_received {:progress, "after-close"}
+      end
+
+      operation = Client.start_tool_call(client, "slow", %{}, on_progress: progress)
+      assert_receive {:progress, "started"}, 2_000
+      assert {:error, :await_timeout} = Client.await(operation, 0)
+      assert :ok = Client.cancel(operation)
+      assert %{"slow_cancelled" => true} = read_peer_message(port)
+      assert :ok = Client.close(client)
+    end
+  end
+
   defp assert_catalog(client) do
     assert {:ok, %{"resources" => [%{"uri" => "test://first"}], "nextCursor" => cursor}} =
              Client.list_resources(client)

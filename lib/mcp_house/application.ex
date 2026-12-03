@@ -7,10 +7,7 @@ defmodule McpHouse.Application do
 
   @impl true
   def start(_type, _args) do
-    children = [
-      # Starts a worker by calling: McpHouse.Worker.start_link(arg)
-      # {McpHouse.Worker, arg}
-    ]
+    children = [{Task.Supervisor, name: McpHouse.Client.Operations}]
 
     # See https://hexdocs.pm/elixir/Supervisor.html
     # for other strategies and supported options

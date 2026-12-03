@@ -19,8 +19,15 @@ defmodule McpHouse.ClientPythonStdioTest do
       assert {:ok, %{"tools" => tools}} = Client.list_tools(client)
       assert Enum.any?(tools, &(&1["name"] == "echo"))
 
+      owner = self()
+
       assert {:ok, %{"content" => [%{"type" => "text", "text" => "stdio"}]}} =
-               Client.call_tool(client, "echo", %{"text" => "stdio"})
+               Client.call_tool(client, "echo", %{"text" => "stdio"},
+                 on_progress: &send(owner, {:progress, &1["progress"]})
+               )
+
+      assert_received {:progress, progress}
+      assert progress == 1
 
       assert :ok = Client.close(client)
       assert {:error, :stdio_closed} = Client.list_tools(client)

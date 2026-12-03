@@ -1,6 +1,7 @@
 defmodule McpHouse.ClientStdioTest do
   use ExUnit.Case, async: true
 
+  alias McpHouse.Client
   alias McpHouse.Client.Stdio
 
   test "assembles split messages and keeps stderr out of the protocol" do
@@ -57,5 +58,43 @@ defmodule McpHouse.ClientStdioTest do
     assert {:ok, %{"pid" => pid}, []} = Stdio.exchange(transport, "{}", 9, 1_000)
     assert :ok = Stdio.close(transport)
     assert {_, 1} = System.cmd("kill", ["-0", Integer.to_string(pid)], stderr_to_stdout: true)
+  end
+
+  test "a cancelled operation never reaches a suspended stdio transport's child" do
+    assert {:ok, transport} = Stdio.start(System.find_executable("cat"), [])
+
+    client = %Client{
+      endpoint: {:stdio, transport},
+      timeout: 1_000,
+      client_info: %{},
+      protocol_version: "2025-11-25"
+    }
+
+    :ok = :sys.suspend(transport)
+
+    try do
+      operation = Client.start_tool_call(client, "must_not_execute", %{})
+      assert dispatch_queued?(transport, 100)
+      assert :ok = Client.cancel(operation)
+      assert {:error, :cancelled} = Client.await(operation)
+    after
+      :ok = :sys.resume(transport)
+    end
+
+    assert :sys.get_state(transport).pending == %{}
+    assert :ok = Stdio.close(transport)
+  end
+
+  defp dispatch_queued?(_transport, 0), do: false
+
+  defp dispatch_queued?(transport, attempts) do
+    case Process.info(transport, :message_queue_len) do
+      {:message_queue_len, length} when length > 0 ->
+        true
+
+      _ ->
+        Process.sleep(5)
+        dispatch_queued?(transport, attempts - 1)
+    end
   end
 end
