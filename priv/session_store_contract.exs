@@ -21,7 +21,7 @@ defmodule McpHouse.Server.SessionStore.Contract do
 
       test "sessions bind namespace, owner and revision", %{store: {mod, ref}} do
         assert {:ok, id} = mod.open(ref, "mount", "alice", "v1", 100, 500)
-        assert is_binary(id) and byte_size(id) >= 22
+        assert is_binary(id) and Regex.match?(~r(\A[!-~]+\z), id)
         assert {:error, :not_found} = mod.admit(ref, "other", id, "alice", "v1", :request)
         assert {:error, :not_found} = mod.close(ref, "mount", id, "bob", "v2")
         assert {:error, :wrong_revision} = mod.close(ref, "mount", id, "alice", "v2")

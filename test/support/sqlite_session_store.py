@@ -21,7 +21,7 @@ def transact(db, operation, args):
     now, = db.execute("SELECT now FROM clock").fetchone()
     if operation == "open":
         ns, owner, rev, idle, lifetime = args
-        sid = secrets.token_urlsafe(32)
+        sid = base64.b85encode(secrets.token_bytes(16)).decode("ascii")
         db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,0)",
                    (ns, base64.b64encode(sid.encode()).decode(), owner, rev, int(idle), now+int(lifetime),
                     now+min(int(idle), int(lifetime))))
