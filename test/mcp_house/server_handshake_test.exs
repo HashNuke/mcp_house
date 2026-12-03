@@ -1,3 +1,5 @@
+Code.require_file("../support/sqlite_session_store.exs", __DIR__)
+
 defmodule McpHouse.ServerHandshakeTest do
   use ExUnit.Case, async: true
   import Plug.Conn
@@ -138,6 +140,29 @@ defmodule McpHouse.ServerHandshakeTest do
     assert get_resp_header(conn, "mcp-session-id") == []
     assert req(opts, :delete, @newer, id).status == 503
     assert req(opts, rpc("ping"), @newer, id).status == 503
+  end
+
+  @tag :python
+  @tag :tmp_dir
+  test "two Plug mounts share an app-provided store and enforce its close", %{
+    raw: raw,
+    tmp_dir: dir
+  } do
+    adapter = McpHouse.Test.SQLiteStore
+    db = Path.join(dir, "mount.db")
+    :ok = adapter.create(db)
+
+    mount = fn ->
+      raw |> Keyword.update!(:sessions, &Keyword.put(&1, :store, {adapter, db})) |> Server.init()
+    end
+
+    first = mount.()
+    second = mount.()
+    id = open(first)
+    assert req(second, rpc("ping"), @newer, id, "other").status == 404
+    assert req(second, rpc("ping"), @newer, id).status == 200
+    assert req(second, :delete, @newer, id).status == 204
+    assert req(first, rpc("ping"), @newer, id).status == 404
   end
 
   test "handshake without storage issues no session ID and supports ordinary tools", %{raw: raw} do
