@@ -62,6 +62,49 @@ defmodule McpHouse.ClientStreamingTest do
     assert {:error, :incomplete_stream} = Client.call_tool(client, "no_resume", %{})
   end
 
+  test "a declined optional GET leaves the same legacy session usable for tool calls" do
+    owner = self()
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "initialize"} = request ->
+          initialize(conn, request, %{"tools" => %{"listChanged" => true}})
+
+        conn, %{"method" => "notifications/initialized"} ->
+          send_resp(conn, 202, "")
+
+        conn, nil ->
+          send(
+            owner,
+            {:listener, get_req_header(conn, "mcp-session-id"),
+             get_req_header(conn, "last-event-id")}
+          )
+
+          send_resp(conn, 405, "")
+
+        conn, %{"method" => "tools/call", "id" => id} ->
+          send(owner, {:call, get_req_header(conn, "mcp-session-id")})
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(%{jsonrpc: "2.0", id: id, result: %{content: []}}))
+      end)
+
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+
+    assert {:ok, listener} =
+             Client.subscribe(client, %{"toolsListChanged" => true}, fn _ ->
+               flunk("unexpected notification")
+             end)
+
+    assert {:error, {:http, 405}} = Client.await(listener)
+    assert_received {:listener, ["test-session"], []}
+    assert {:ok, %{"content" => []}} = Client.call_tool(client, "echo", %{})
+    assert_received {:call, ["test-session"]}
+    refute_received {:listener, _, _}
+    refute_received {:call, _}
+  end
+
   test "cancels the specific legacy RPC and makes the worker terminal" do
     owner = self()
 
@@ -151,8 +194,8 @@ defmodule McpHouse.ClientStreamingTest do
     "http://127.0.0.1:#{port}/mcp"
   end
 
-  defp initialize(conn, request) do
-    result = %{"protocolVersion" => "2025-11-25", "capabilities" => %{}}
+  defp initialize(conn, request, caps \\ %{}) do
+    result = %{"protocolVersion" => "2025-11-25", "capabilities" => caps}
     message = Jason.encode!(%{"jsonrpc" => "2.0", "id" => request["id"], "result" => result})
 
     conn

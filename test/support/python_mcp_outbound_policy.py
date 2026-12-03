@@ -5,16 +5,37 @@ import json
 import logging
 import socket
 import sys
+from pathlib import Path
+
+import mcp as sdk
+from mcp.server import Server
 from importlib.metadata import version
 
 import uvicorn
 
-from python_mcp_peer import legacy_event_store, mcp
+from python_mcp_peer import legacy_event_store, mcp, poll_echo
+
+
+class ToolsOnlyServer(Server):
+    def get_capabilities(self, *args, **kwargs):
+        capabilities = super().get_capabilities(*args, **kwargs)
+        capabilities.tools.list_changed = None
+        return capabilities
 
 
 async def main():
     assert version("mcp") == "2.3.0"
-    app = mcp.streamable_http_app(
+    tools_only = sys.argv[1:] in (["tools-only"], ["hold-resume"])
+    peer = mcp
+    if tools_only:
+        sys.path.insert(0, str(Path(sdk.__file__).resolve().parents[2]))
+        from tests.interaction.transports.test_streamable_http import _smoke_server
+
+        tools = _smoke_server()
+        tools.tool()(poll_echo)
+        peer = ToolsOnlyServer("tools only", on_list_tools=tools._handle_list_tools, on_call_tool=tools._handle_call_tool)
+
+    app = peer.streamable_http_app(
         json_response=False,
         event_store=legacy_event_store(),
         retry_interval=0,
@@ -61,6 +82,17 @@ async def main():
                 return initial_messages.pop(0)
             return await receive()
 
+        if sys.argv[1:] == ["hold-resume"] and scope["method"] == "GET":
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+            await send({"type": "http.response.body", "body": b": open\n\n", "more_body": True})
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            print(json.dumps({"wire": {"disconnected_resume": headers[b"mcp-session-id"].decode()}}), flush=True)
+            return
+        if tools_only and scope["method"] == "GET":
+            await send({"type": "http.response.start", "status": 405, "headers": [(b"allow", b"POST, DELETE")]})
+            await send({"type": "http.response.body", "body": b""})
+            return
         await app(scope, receive_with_initial_message, send)
 
     with socket.socket() as listener:
