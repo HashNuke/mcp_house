@@ -15,11 +15,11 @@ Turn functions in your Elixir app into tools that AI clients can call through th
 
 The HTTP server enables all three revisions by default. Use `:protocol_versions` to restrict an individual mount.
 
-| Protocol version | Server | Client | Features introduced in this revision (highlights) |
+| Protocol version | Server | Client | New features |
 | --- | :---: | :---: | --- |
-| [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) | ✅ | ✅ | • Send requests without an initialization handshake.<br>• Discover server capabilities with `server/discover`.<br>• Route HTTP requests using headers for the method, tool name, and selected arguments. |
-| [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/changelog) | ✅ | ✅ | • Discover authorization servers via OpenID Connect.<br>• Poll a tool’s event stream when the server disconnects between updates. |
-| [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/changelog) | ✅ | — | • Return structured data from tools.<br>• Send the negotiated protocol version in the HTTP headers of follow-up requests. |
+| [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) | ✅ | ✅ | • Stateless requests<br>• `server/discover`<br>• HTTP routing headers |
+| [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/changelog) | ✅ | ✅ | • OpenID Connect discovery<br>• SSE polling |
+| [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/changelog) | ✅ | — | • Structured tool output<br>• `MCP-Protocol-Version` header |
 
 ## Installation
 
