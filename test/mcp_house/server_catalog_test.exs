@@ -182,6 +182,7 @@ defmodule McpHouse.ServerCatalogTest do
 
   test "malformed content metadata is reported as a handler error" do
     for content <- [
+          %{type: "text", text: "hi", _meta: "bad"},
           %{type: "text", text: "hi", annotations: []},
           %{type: "resource", resource: %{uri: "memo:test", mimeType: 42, text: "hi"}}
         ] do

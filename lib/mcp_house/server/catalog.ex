@@ -13,6 +13,7 @@ defmodule McpHouse.Server.Catalog do
   @descriptor_schema JSV.build!(%{
                        "type" => "object",
                        "properties" => %{
+                         "_meta" => %{"type" => "object"},
                          "name" => @string,
                          "title" => @string,
                          "description" => @string,
