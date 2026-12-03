@@ -10,7 +10,16 @@ defmodule McpHouse.Client.OAuth do
   alias McpHouse.Client.HTTP
 
   @derive {Inspect, only: [:resource, :issuer]}
-  defstruct [:resource, :issuer, :authorize, :token, :scope, :require_issuer, :timeout]
+  defstruct [
+    :resource,
+    :issuer,
+    :authorize,
+    :token,
+    :scope,
+    :require_issuer,
+    :timeout,
+    :network_policy
+  ]
 
   defmodule Transaction do
     @moduledoc false
@@ -18,16 +27,23 @@ defmodule McpHouse.Client.OAuth do
     defstruct [:oauth, :client_id, :redirect_uri, :verifier, :state]
   end
 
-  @doc "Discovers metadata for a protected MCP URL and a caller-selected issuer."
+  @doc """
+  Discovers metadata for a protected MCP URL and a caller-selected issuer.
+
+  Pass the same :network_policy used by McpHouse.Client.connect/2 to validate
+  the destination of every discovery, token exchange, and refresh request.
+  """
   def discover(resource, opts) when is_binary(resource) do
     timeout = Keyword.get(opts, :timeout, 30_000)
+    network_policy = Keyword.get(opts, :network_policy)
+    transport = {timeout, network_policy}
 
     with {:ok, endpoint} <- secure_uri(resource),
          {:ok, issuer} <- secure_uri(Keyword.get(opts, :issuer)),
-         {:ok, challenge} <- challenge(endpoint, timeout),
-         {:ok, metadata} <- protected_metadata(endpoint, challenge, timeout),
+         {:ok, challenge} <- challenge(endpoint, transport),
+         {:ok, metadata} <- protected_metadata(endpoint, challenge, transport),
          :ok <- verify_issuer(metadata, Keyword.fetch!(opts, :issuer)),
-         {:ok, oauth} <- authorization_metadata(issuer, Keyword.fetch!(opts, :issuer), timeout) do
+         {:ok, oauth} <- authorization_metadata(issuer, Keyword.fetch!(opts, :issuer), transport) do
       scope = challenge_field(challenge, "scope") || metadata_scope(metadata)
       {:ok, %{oauth | resource: metadata["resource"], scope: scope}}
     end
@@ -111,7 +127,9 @@ defmodule McpHouse.Client.OAuth do
       {"accept", "application/json"}
     ]
 
-    case HTTP.exchange(oauth.token, "POST", headers, form, :document, oauth.timeout) do
+    transport = {oauth.timeout, oauth.network_policy}
+
+    case exchange(oauth.token, "POST", headers, form, :document, transport) do
       {:ok, 200, _headers, body} -> decode_tokens(body)
       {:ok, status, _headers, _body} -> {:error, {:oauth_token_http, status}}
       error -> error
@@ -129,7 +147,7 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  defp challenge(endpoint, timeout) do
+  defp challenge(endpoint, transport) do
     version = "2026-07-28"
 
     headers = [
@@ -153,7 +171,7 @@ defmodule McpHouse.Client.OAuth do
         }
       })
 
-    case HTTP.exchange(endpoint, "POST", headers, body, :headers_only, timeout) do
+    case exchange(endpoint, "POST", headers, body, :headers_only, transport) do
       {:ok, status, headers} when status in [401, 403] ->
         {:ok, Enum.filter(headers, fn {name, _} -> name == "www-authenticate" end)}
 
@@ -165,7 +183,7 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  defp protected_metadata(endpoint, challenge, timeout) do
+  defp protected_metadata(endpoint, challenge, transport) do
     path = if(endpoint.path in [nil, "/"], do: "", else: endpoint.path)
     well_known = "/.well-known/oauth-protected-resource"
 
@@ -181,7 +199,7 @@ defmodule McpHouse.Client.OAuth do
              locations
            ),
          {:ok, %{"resource" => resource} = metadata, expected} <-
-           fetch_metadata(locations, timeout),
+           fetch_metadata(locations, transport),
          {:ok, audience} <- secure_uri(resource),
          true <- same_resource?(audience, expected) do
       {:ok, metadata}
@@ -215,7 +233,7 @@ defmodule McpHouse.Client.OAuth do
 
   defp verify_issuer(_metadata, _issuer), do: {:error, :oauth_issuer_mismatch}
 
-  defp authorization_metadata(issuer, issuer_string, timeout) do
+  defp authorization_metadata(issuer, issuer_string, {timeout, network_policy} = transport) do
     path = String.trim_trailing(issuer.path || "", "/")
 
     urls = [
@@ -227,7 +245,7 @@ defmodule McpHouse.Client.OAuth do
     candidates = Enum.map(urls, &{&1, issuer})
 
     with {:ok, %{"issuer" => ^issuer_string} = metadata, _expected} <-
-           fetch_metadata(candidates, timeout),
+           fetch_metadata(candidates, transport),
          {:ok, authorize} <- secure_uri(metadata["authorization_endpoint"]),
          {:ok, token} <- secure_uri(metadata["token_endpoint"]),
          :ok <- issuer_endpoint(authorize, issuer),
@@ -241,6 +259,7 @@ defmodule McpHouse.Client.OAuth do
          authorize: authorize,
          token: token,
          timeout: timeout,
+         network_policy: network_policy,
          require_issuer: metadata["authorization_response_iss_parameter_supported"] == true
        }}
     else
@@ -250,10 +269,12 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  defp fetch_metadata([], _timeout), do: {:error, :oauth_metadata_unavailable}
+  defp fetch_metadata([], _transport), do: {:error, :oauth_metadata_unavailable}
 
-  defp fetch_metadata([{endpoint, expected} | rest], timeout) do
-    case HTTP.exchange(endpoint, "GET", [{"accept", "application/json"}], nil, :document, timeout) do
+  defp fetch_metadata([{endpoint, expected} | rest], transport) do
+    headers = [{"accept", "application/json"}]
+
+    case exchange(endpoint, "GET", headers, nil, :document, transport) do
       {:ok, 200, _headers, body} ->
         case Jason.decode(body) do
           {:ok, metadata} when is_map(metadata) -> {:ok, metadata, expected}
@@ -261,7 +282,7 @@ defmodule McpHouse.Client.OAuth do
         end
 
       {:ok, status, _headers, _body} when status in [404, 405] ->
-        fetch_metadata(rest, timeout)
+        fetch_metadata(rest, transport)
 
       {:ok, status, _headers, _body} ->
         {:error, {:oauth_metadata_http, status}}
@@ -269,6 +290,12 @@ defmodule McpHouse.Client.OAuth do
       error ->
         error
     end
+  end
+
+  defp exchange(endpoint, method, headers, body, response, {timeout, network_policy}) do
+    HTTP.exchange(endpoint, method, headers, body, response, timeout,
+      network_policy: network_policy
+    )
   end
 
   defp challenge_field(headers, field) do

@@ -32,6 +32,7 @@ defmodule McpHouse.Client do
     :capabilities,
     :session_id,
     :bearer_token,
+    :network_policy,
     :request_id,
     :on_notification,
     :on_dispatched,
@@ -56,6 +57,14 @@ defmodule McpHouse.Client do
 
   For a protected HTTP endpoint, pass a token or zero-arity token provider
   as :bearer_token. A provider supplies the current token on each request.
+
+  Pass a :network_policy keyword list to require verified HTTPS and public
+  addresses. An optional unary :resolver returns {:ok, addresses} with IPv4
+  or IPv6 tuples. Every returned address must pass the policy before dialing.
+  Supply a binary :allow_address callback (endpoint URI and address) to define
+  the permitted HTTPS addresses. These callbacks run in a worker process
+  within the request budget. The :cacerts option supplies trusted DER CA
+  certificates. Set :allow_loopback_http to true for local test fixtures.
 
   Set :on_elicitation to a unary handler that accepts the server's request
   parameters and returns a map with action accept, decline, or cancel.
@@ -117,6 +126,7 @@ defmodule McpHouse.Client do
       client_info:
         Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"}),
       bearer_token: Keyword.get(opts, :bearer_token),
+      network_policy: Keyword.get(opts, :network_policy),
       connection_ref: make_ref(),
       on_elicitation: Keyword.get(opts, :on_elicitation),
       input_max_rounds: Keyword.get(opts, :input_max_rounds, 10),
@@ -769,6 +779,7 @@ defmodule McpHouse.Client do
   defp http_exchange(client, method, headers, body, response, rpc_method \\ nil) do
     opts = [
       authorize: fn -> bearer_headers(client) end,
+      network_policy: client.network_policy,
       admit: client.admit,
       request_context: %{rpc_method: rpc_method, session_id: client.session_id},
       submission: if(rpc_method == "tools/call", do: client.submission),

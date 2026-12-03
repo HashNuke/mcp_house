@@ -1,7 +1,7 @@
 defmodule McpHouse.Client.HTTP do
   @moduledoc false
 
-  alias McpHouse.Client.SSE
+  alias McpHouse.Client.{Deadline, NetworkPolicy, SSE}
   alias Mint.HTTP
   alias Plug.Conn.Utils
 
@@ -20,6 +20,7 @@ defmodule McpHouse.Client.HTTP do
       notify: Keyword.get(opts, :on_notification),
       handle_request: Keyword.get(opts, :on_request),
       authorize: Keyword.get(opts, :authorize),
+      network_policy: Keyword.get(opts, :network_policy),
       admit: Keyword.get(opts, :admit),
       request_context: Keyword.get(opts, :request_context, %{}),
       submission: Keyword.get(opts, :submission),
@@ -34,26 +35,26 @@ defmodule McpHouse.Client.HTTP do
   end
 
   defp send_request(endpoint, method, headers, body, response, deadline, state) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining > 0 do
-      with {:ok, credentials} <- authorization(state) do
-        endpoint
-        |> request_once(
-          method,
-          headers ++ credentials,
-          body,
-          response,
-          deadline,
-          state,
-          remaining
-        )
-        |> maybe_resume_after_disconnect(state)
-        |> maybe_resume(endpoint, headers, response, deadline, state)
-      end
-    else
-      {:error, :timeout}
+    with :ok <- check_deadline(deadline),
+         {:ok, addresses, tls_opts} <- targets(endpoint, state.network_policy, deadline),
+         {:ok, credentials} <- authorization(state) do
+      endpoint
+      |> request_once(method, headers ++ credentials, body, response, deadline, state, {
+        addresses,
+        tls_opts
+      })
+      |> maybe_resume_after_disconnect(state)
+      |> maybe_resume(endpoint, headers, response, deadline, state)
     end
+  end
+
+  defp targets(endpoint, nil, _deadline), do: NetworkPolicy.targets(endpoint, nil)
+
+  defp targets(endpoint, policy, deadline) do
+    Deadline.run(deadline, fn -> NetworkPolicy.targets(endpoint, policy) end, {
+      :error,
+      {:network_policy, :policy_failed}
+    })
   end
 
   defp authorization(%{authorize: nil}), do: {:ok, []}
@@ -69,25 +70,44 @@ defmodule McpHouse.Client.HTTP do
 
   defp maybe_resume_after_disconnect(result, _state), do: result
 
-  defp request_once(endpoint, method, headers, body, response, deadline, state, timeout) do
-    scheme = if endpoint.scheme == "https", do: :https, else: :http
-
-    case HTTP.connect(scheme, endpoint.host, endpoint.port,
-           mode: :passive,
-           transport_opts: [timeout: timeout, send_timeout: timeout]
-         ) do
-      {:ok, conn} ->
-        try do
-          with :ok <- admit_request(state, endpoint, method),
-               :ok <- check_deadline(deadline) do
-            send_wire_request(conn, endpoint, method, headers, body, response, deadline, state)
-          end
-        after
-          HTTP.close(conn)
+  defp request_once(endpoint, method, headers, body, response, deadline, state, targets) do
+    with {:ok, conn} <- connect(endpoint, targets, deadline) do
+      try do
+        with :ok <- admit_request(state, endpoint, method),
+             :ok <- check_deadline(deadline) do
+          send_wire_request(conn, endpoint, method, headers, body, response, deadline, state)
         end
+      after
+        HTTP.close(conn)
+      end
+    end
+  end
 
-      {:error, error} ->
-        transport_error(error)
+  defp connect(endpoint, {[address | rest], tls_opts}, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0,
+      do: dial(endpoint, address, rest, tls_opts, deadline, remaining),
+      else: {:error, :timeout}
+  end
+
+  defp dial(endpoint, address, rest, tls_opts, deadline, remaining) do
+    scheme = if endpoint.scheme == "https", do: :https, else: :http
+    tls_opts = if scheme == :https, do: tls_opts, else: []
+
+    transport_opts = [timeout: remaining, send_timeout: remaining] ++ tls_opts
+
+    transport_opts =
+      if is_tuple(address) and tuple_size(address) == 8,
+        do: [inet6: true, inet4: false] ++ transport_opts,
+        else: transport_opts
+
+    opts = [mode: :passive, hostname: endpoint.host, transport_opts: transport_opts]
+
+    case HTTP.connect(scheme, address, endpoint.port, opts) do
+      {:ok, conn} -> {:ok, conn}
+      {:error, error} when rest == [] -> transport_error(error)
+      {:error, _error} -> connect(endpoint, {rest, tls_opts}, deadline)
     end
   end
 
