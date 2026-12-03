@@ -31,12 +31,17 @@ defmodule McpHouse.Server do
       info: %{name: Keyword.fetch!(opts, :name), version: Keyword.fetch!(opts, :version)},
       origins: Keyword.get(opts, :allowed_origins, []),
       tools: registry,
-      listing:
-        Enum.map(
-          tools,
-          &%{name: &1.name, description: &1.description, inputSchema: &1.input_schema}
-        )
+      visible?: Keyword.get(opts, :tool_visible?),
+      listing: Enum.map(tools, &descriptor/1)
     }
+  end
+
+  defp descriptor(tool) do
+    Map.merge(Map.take(tool, [:annotations]), %{
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.input_schema
+    })
   end
 
   defp prepare_tool(%{
@@ -102,14 +107,17 @@ defmodule McpHouse.Server do
          cacheScope: "private"
        }}
 
-  defp dispatch("tools/list", _, _, opts),
-    do: {:ok, %{tools: opts.listing, ttlMs: 0, cacheScope: "private"}}
+  defp dispatch("tools/list", _, conn, opts) do
+    tools = Enum.filter(opts.listing, &visible?(opts.visible?, &1.name, conn))
+    {:ok, %{tools: tools, ttlMs: 0, cacheScope: "private"}}
+  end
 
   defp dispatch("tools/call", %{"name" => name} = params, conn, opts) when is_binary(name) do
     args = Map.get(params, "arguments", %{})
 
     with true <- is_map(args),
          {:ok, tool} <- Map.fetch(opts.tools, name),
+         true <- visible?(opts.visible?, name, conn),
          :ok <- Headers.validate(conn, tool.headers, args) do
       case JSV.validate(args, tool.validator) do
         {:ok, _} -> invoke(tool.handler, args, conn)
@@ -123,6 +131,9 @@ defmodule McpHouse.Server do
 
   defp dispatch("tools/call", _, _, _), do: invalid_params()
   defp dispatch(_, _, _, _), do: {:error, 404, -32_601, "Method not found"}
+
+  defp visible?(nil, _, _), do: true
+  defp visible?(check, name, conn), do: check.(name, conn) === true
 
   defp invoke(handler, args, conn) do
     case handler.(args, conn) do

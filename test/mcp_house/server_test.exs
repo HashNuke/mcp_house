@@ -221,4 +221,42 @@ defmodule McpHouse.ServerTest do
       assert Jason.decode!(text) == data
     end
   end
+
+  test "host access policy filters both listings and calls and preserves tool annotations" do
+    owner = self()
+
+    base = %{
+      description: "Read a record",
+      input_schema: %{"type" => "object"},
+      annotations: %{"readOnlyHint" => true},
+      handler: fn _, _ ->
+        send(owner, :executed)
+        {:ok, "done"}
+      end
+    }
+
+    opts =
+      Server.init(
+        name: "demo",
+        version: "1",
+        tools: [Map.put(base, :name, "public"), Map.put(base, :name, "admin")],
+        tool_visible?: fn name, conn -> name == "public" or conn.assigns.actor == "admin" end
+      )
+
+    assert {200,
+            %{
+              "result" => %{
+                "tools" => [%{"name" => "public", "annotations" => %{"readOnlyHint" => true}}]
+              }
+            }} = result(request("tools/list", %{}), opts)
+
+    conn = request("tools/call", %{"name" => "admin"}, %{"mcp-name" => "admin"})
+    assert {400, %{"error" => %{"code" => -32_602}}} = result(conn, opts)
+    refute_received :executed
+
+    assert {200, %{"result" => %{"isError" => false}}} =
+             result(assign(conn, :actor, "admin"), opts)
+
+    assert_received :executed
+  end
 end
