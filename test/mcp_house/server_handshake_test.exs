@@ -203,4 +203,49 @@ defmodule McpHouse.ServerHandshakeTest do
 
   def observe(_, measurements, metadata, owner),
     do: send(owner, {:session, measurements, metadata})
+
+  test "rejects cross-profile metadata and duplicate headers before session mutation", %{raw: raw} do
+    opts = Server.init(Keyword.put(raw, :protocol_versions, ["2026-07-28", @newer]))
+    id = open(opts)
+    headers = [{"mcp-session-id", id}, {"mcp-protocol-version", @newer}]
+    method = {"mcp-method", "ping"}
+
+    for {verb, body, extra} <- [
+          {:delete, %{}, [method, method]},
+          {:post,
+           rpc("tools/list", %{"_meta" => %{"io.modelcontextprotocol/clientCapabilities" => %{}}}),
+           []},
+          {:post, rpc("tools/list"), [{"mcp-param-region", "eu"}]}
+        ] do
+      assert raw_request(opts, verb, body, headers ++ extra).status == 400
+    end
+
+    assert req(opts, rpc("ping"), @newer, id).status == 200
+    note = Map.delete(rpc("notifications/cancelled"), "id")
+
+    for {body, extra} <- [
+          {note, [method, method]},
+          {put_in(note, ["params", "_meta"], %{
+             "io.modelcontextprotocol/protocolVersion" => @newer
+           }), []}
+        ] do
+      assert raw_request(opts, :post, body, [{"mcp-protocol-version", "2026-07-28"} | extra]).status ==
+               400
+    end
+  end
+
+  defp raw_request(opts, verb, body, headers) do
+    conn = Plug.Test.conn(verb, "/mcp", Jason.encode!(body)) |> assign(:actor, "alice")
+
+    Server.call(
+      %{
+        conn
+        | req_headers: [
+            {"content-type", "application/json"},
+            {"accept", "application/json"} | headers
+          ]
+      },
+      opts
+    )
+  end
 end

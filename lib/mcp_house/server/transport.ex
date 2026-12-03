@@ -102,13 +102,24 @@ defmodule McpHouse.Server.Transport do
 
   defp notification(_conn, params) when not is_map(params) and not is_nil(params), do: invalid()
 
-  defp notification(conn, _params) do
+  defp notification(conn, params) do
     case get_req_header(conn, "mcp-protocol-version") do
-      [@revision] -> reject(conn, 202)
+      [@revision] -> accept_notification(conn, params)
       [version] -> {:version, nil, version}
       _ -> {:error, nil, 400, -32_020, "Invalid protocol version header"}
     end
   end
+
+  defp accept_notification(conn, params) do
+    if Headers.duplicated?(conn) or conflicting_version?(params) do
+      {:error, nil, 400, -32_020, "Conflicting notification routing metadata"}
+    else
+      reject(conn, 202)
+    end
+  end
+
+  defp conflicting_version?(%{"_meta" => %{@version_key => rev}}), do: rev != @revision
+  defp conflicting_version?(_), do: false
 
   defp route(
          conn,

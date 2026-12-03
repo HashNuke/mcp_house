@@ -42,18 +42,26 @@ defmodule McpHouse.Server.Handshake do
   end
 
   defp modern_fields?(conn, body) do
-    get_req_header(conn, "mcp-method") != [] or get_req_header(conn, "mcp-name") != [] or
-      modern_meta?(body)
+    Enum.any?(conn.req_headers, fn {name, _} -> modern_header?(name) end) or modern_meta?(body)
   end
 
-  defp modern_meta?(%{
-         "params" => %{"_meta" => %{"io.modelcontextprotocol/protocolVersion" => _}}
-       }),
-       do: true
+  defp modern_header?("mcp-param-" <> _), do: true
+  defp modern_header?(name), do: name in ["mcp-method", "mcp-name"]
+
+  @modern_meta Enum.map(
+                 ~w(protocolVersion clientInfo clientCapabilities logLevel),
+                 &("io.modelcontextprotocol/" <> &1)
+               )
+  defp modern_meta?(%{"params" => %{"_meta" => meta}}) when is_map(meta),
+    do: Enum.any?(@modern_meta, &Map.has_key?(meta, &1))
 
   defp modern_meta?(_), do: false
 
   def delete(conn, config) do
+    if modern_fields?(conn, nil), do: {:error, 400}, else: close(conn, config)
+  end
+
+  defp close(conn, config) do
     with [rev] <- get_req_header(conn, "mcp-protocol-version"),
          true <- rev in config.versions do
       Sessions.run(config.sessions, :close, conn, rev)
