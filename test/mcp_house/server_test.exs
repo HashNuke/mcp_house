@@ -259,4 +259,16 @@ defmodule McpHouse.ServerTest do
 
     assert_received :executed
   end
+
+  test "rejects malformed optional client identity before invoking a tool", %{opts: opts} do
+    for identity <- ["private", %{"name" => 1}, %{"name" => "x"}] do
+      conn = call("hi")
+      {:ok, raw, conn} = read_body(conn)
+      parsed = Jason.decode!(raw)
+      bad = put_in(parsed, ["params", "_meta", "io.modelcontextprotocol/clientInfo"], identity)
+      assert {400, %{"error" => %{"code" => -32_602}}} = result(%{conn | body_params: bad}, opts)
+    end
+
+    refute_received {:called, _, _}
+  end
 end

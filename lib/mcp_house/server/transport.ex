@@ -115,6 +115,9 @@ defmodule McpHouse.Server.Transport do
       version != @revision ->
         {:version, id, version}
 
+      not valid_identity?(params["_meta"]["io.modelcontextprotocol/clientInfo"]) ->
+        {:error, id, 400, -32_602, "Invalid clientInfo"}
+
       true ->
         {:ok, id, method, params}
     end
@@ -122,6 +125,13 @@ defmodule McpHouse.Server.Transport do
 
   defp route(_, id, _, _),
     do: {:error, id, 400, -32_602, "Request requires #{@version_key} and #{@caps_key}"}
+
+  defp valid_identity?(nil), do: true
+
+  defp valid_identity?(%{"name" => name, "version" => version}),
+    do: is_binary(name) and is_binary(version)
+
+  defp valid_identity?(_), do: false
 
   defp name_matches?(conn, "tools/call", %{"name" => name}) when is_binary(name),
     do: Enum.map(get_req_header(conn, "mcp-name"), &Headers.decode/1) == [name]

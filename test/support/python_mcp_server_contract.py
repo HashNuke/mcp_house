@@ -36,6 +36,8 @@ CASES = (
     "handle_modern_request_rejects_mismatched_method_header_with_400_and_header_mismatch",
     "handle_modern_request_rejects_mismatched_name_header_with_400_and_header_mismatch",
     "accept_missing_sse_ok_in_json_mode",
+    "accept_wildcard_satisfies_both_response_modes[True]",
+    "modern_tools_call_rejects_mcp_param_mismatch_with_400_and_header_mismatch[True]",
     "modern_tools_call_leaves_mis_shaped_name_and_arguments_to_dispatch",
     "modern_post_rejects_a_duplicated_routing_header",
     "modern_tools_call_validates_mcp_param_headers_for_a_pair_only_envelope",
