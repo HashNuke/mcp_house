@@ -34,6 +34,8 @@ jobs:
         with:
           repository: modelcontextprotocol/python-sdk
           ref: 2118f14f8a19bc158d8a1cf90af58d85d187f849
+          # The SDK derives its package version from Git tags.
+          fetch-depth: 0
           path: vendor/mcp-python-sdk
           persist-credentials: false
 
