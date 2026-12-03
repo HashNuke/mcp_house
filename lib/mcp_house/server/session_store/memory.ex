@@ -23,7 +23,7 @@ defmodule McpHouse.Server.SessionStore.Memory do
     do: call(ref, {:close, {namespace, id}, principal, revision})
 
   defp call(ref, message) do
-    GenServer.call(ref, message)
+    GenServer.call(ref, message, :infinity)
   catch
     :exit, _ -> {:error, :unavailable}
   end

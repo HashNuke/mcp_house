@@ -12,6 +12,21 @@ defmodule McpHouse.Server.MemoryStoreTest do
     %{store: {Memory, ref}, advance: &:atomics.add(clock, 1, &1)}
   end
 
+  @tag timeout: 10_000
+  test "a queued admission returns its committed outcome", %{store: {_, ref}} do
+    {:ok, id} = Memory.open(ref, "A", "a", "v", 10, 25)
+    :ok = :sys.suspend(ref)
+    task = Task.async(fn -> Memory.admit(ref, "A", id, "a", "v", :request) end)
+
+    try do
+      assert Task.yield(task, 5_100) == nil
+    after
+      :sys.resume(ref)
+    end
+
+    assert Task.await(task) == :ok
+  end
+
   test "a stopped store reports an outage", %{store: {_, ref}} do
     GenServer.stop(ref)
     assert {:error, :unavailable} = Memory.open(ref, "A", "alice", "v1", 10, 25)
