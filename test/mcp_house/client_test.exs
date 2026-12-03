@@ -323,6 +323,34 @@ defmodule McpHouse.ClientTest do
     })
   end
 
+  test "resource, prompt and completion APIs use their own advertised capability" do
+    for advertised <- ["resources", "prompts", "completions"] do
+      {:ok, client} =
+        Client.connect(
+          endpoint(fn conn, request ->
+            assert request["method"] == "server/discover"
+
+            reply(conn, request, %{
+              "supportedVersions" => [@revision],
+              "capabilities" => %{advertised => %{}}
+            })
+          end)
+        )
+
+      for {capability, call} <- [
+            {"resources", fn -> Client.list_resources(client) end},
+            {"resources", fn -> Client.list_resource_templates(client) end},
+            {"resources", fn -> Client.read_resource(client, "test://resource") end},
+            {"prompts", fn -> Client.list_prompts(client) end},
+            {"prompts", fn -> Client.get_prompt(client, "greet") end},
+            {"completions", fn -> Client.complete(client, %{}, %{}) end}
+          ],
+          capability != advertised do
+        assert {:error, {:unsupported_capability, ^capability}} = call.()
+      end
+    end
+  end
+
   defp endpoint(handler) do
     plug = fn conn, _opts ->
       assert conn.method == "POST"

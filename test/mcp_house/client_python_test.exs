@@ -40,12 +40,44 @@ defmodule McpHouse.ClientPythonTest do
 
       assert {:ok, %{"isError" => true}} = Client.call_tool(client, "fail", %{})
       assert_annotated_tool(client, tools, port, expected_type)
+      assert_catalog(client)
       assert :ok = Client.close(client)
 
       if client.session_id do
         assert {:error, :session_expired} = Client.list_tools(client)
       end
     end
+  end
+
+  defp assert_catalog(client) do
+    assert {:ok, %{"resources" => [%{"uri" => "test://first"}], "nextCursor" => cursor}} =
+             Client.list_resources(client)
+
+    assert {:ok, %{"resources" => [%{"uri" => "test://second"}]}} =
+             Client.list_resources(client, cursor: cursor)
+
+    assert {:ok, %{"contents" => [%{"text" => "second resource", "mimeType" => "text/plain"}]}} =
+             Client.read_resource(client, "test://second")
+
+    assert {:ok, %{"contents" => [%{"blob" => "AP8=", "mimeType" => "application/octet-stream"}]}} =
+             Client.read_resource(client, "test://blob")
+
+    assert {:ok, %{"resourceTemplates" => [%{"uriTemplate" => "test://greeting/{name}"}]}} =
+             Client.list_resource_templates(client)
+
+    assert {:ok, %{"prompts" => [%{"name" => "greet"}]}} = Client.list_prompts(client)
+
+    assert {:ok,
+            %{"messages" => [%{"role" => "user", "content" => %{"text" => "Please greet Ada."}}]}} =
+             Client.get_prompt(client, "greet", %{"name" => "Ada"})
+
+    assert {:ok, %{"completion" => %{"values" => ["Grace"]}}} =
+             Client.complete(
+               client,
+               %{"type" => "ref/prompt", "name" => "greet"},
+               %{"name" => "name", "value" => ""},
+               context_arguments: %{"excluded" => "Ada"}
+             )
   end
 
   defp assert_annotated_tool(client, tools, port, expected_type) do

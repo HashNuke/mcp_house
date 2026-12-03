@@ -56,16 +56,77 @@ defmodule McpHouse.Client do
   `:cursor` to fetch another page.
   """
   def list_tools(%__MODULE__{} = client, opts \\ []) do
-    params =
-      Map.new(opts |> Keyword.take([:cursor]), fn {:cursor, cursor} -> {"cursor", cursor} end)
-
-    case request(client, "tools/list", params, [], %{}) do
+    case request(client, "tools/list", cursor_params(opts), [], %{}) do
       {:ok, %{"tools" => tools} = result}
       when client.protocol_version == @revision and is_list(tools) ->
         {:ok, %{result | "tools" => Enum.filter(tools, &valid_tool?/1)}}
 
       result ->
         result
+    end
+  end
+
+  @doc "Lists one page of resources. Pass the previous nextCursor as :cursor."
+  def list_resources(%__MODULE__{} = client, opts \\ []) do
+    feature_request(client, "resources", "resources/list", cursor_params(opts))
+  end
+
+  @doc "Lists one page of resource templates. Pass the previous nextCursor as :cursor."
+  def list_resource_templates(%__MODULE__{} = client, opts \\ []) do
+    feature_request(client, "resources", "resources/templates/list", cursor_params(opts))
+  end
+
+  @doc "Reads the resource at the specified URI."
+  def read_resource(%__MODULE__{} = client, uri) when is_binary(uri) do
+    feature_request(client, "resources", "resources/read", %{"uri" => uri}, uri)
+  end
+
+  @doc "Lists one page of prompts. Pass the previous nextCursor as :cursor."
+  def list_prompts(%__MODULE__{} = client, opts \\ []) do
+    feature_request(client, "prompts", "prompts/list", cursor_params(opts))
+  end
+
+  @doc "Renders a named prompt with a map of string arguments."
+  def get_prompt(%__MODULE__{} = client, name, arguments \\ %{})
+      when is_binary(name) and is_map(arguments) do
+    feature_request(
+      client,
+      "prompts",
+      "prompts/get",
+      %{"name" => name, "arguments" => arguments},
+      name
+    )
+  end
+
+  @doc """
+  Completes an argument for a prompt or resource template.
+
+  Pass the MCP reference and argument as maps. Use the context_arguments option
+  to include previously resolved argument values.
+  """
+  def complete(%__MODULE__{} = client, reference, argument, opts \\ [])
+      when is_map(reference) and is_map(argument) do
+    params = %{"ref" => reference, "argument" => argument}
+
+    params =
+      case Keyword.fetch(opts, :context_arguments) do
+        {:ok, arguments} -> Map.put(params, "context", %{"arguments" => arguments})
+        :error -> params
+      end
+
+    feature_request(client, "completions", "completion/complete", params)
+  end
+
+  defp cursor_params(opts) do
+    Map.new(Keyword.take(opts, [:cursor]), fn {:cursor, cursor} -> {"cursor", cursor} end)
+  end
+
+  defp feature_request(client, capability, method, params, name \\ nil) do
+    if is_map(client.capabilities) and is_map(Map.get(client.capabilities, capability)) do
+      headers = if name, do: [{"mcp-name", ToolHeaders.encode_value(name)}], else: []
+      request(client, method, params, headers, %{})
+    else
+      {:error, {:unsupported_capability, capability}}
     end
   end
 

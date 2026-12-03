@@ -10,12 +10,56 @@ from typing import Annotated
 
 import uvicorn
 from mcp import Client
+import mcp.types as types
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 REVISION = "2026-07-28"
-mcp = MCPServer("McpHouse reference peer")
+
+
+class ReferenceServer(MCPServer):
+    async def _handle_list_resources(self, ctx, params):
+        if params and params.cursor == "second":
+            return types.ListResourcesResult(
+                resources=[types.Resource(uri="test://second", name="second")]
+            )
+        return types.ListResourcesResult(
+            resources=[types.Resource(uri="test://first", name="first")],
+            next_cursor="second",
+        )
+
+
+mcp = ReferenceServer("McpHouse reference peer")
+
+
+@mcp.resource("test://second", mime_type="text/plain")
+def second_resource() -> str:
+    return "second resource"
+
+
+@mcp.resource("test://blob", mime_type="application/octet-stream")
+def blob_resource() -> bytes:
+    return b"\x00\xff"
+
+
+@mcp.resource("test://greeting/{name}", mime_type="text/plain")
+def greeting_resource(name: str) -> str:
+    return f"Hello, {name}"
+
+
+@mcp.prompt()
+def greet(name: str) -> str:
+    return f"Please greet {name}."
+
+
+@mcp.completion()
+async def complete(ref, argument, context):
+    if isinstance(ref, types.PromptReference) and ref.name == "greet" and argument.name == "name":
+        excluded = (context.arguments or {}).get("excluded") if context else None
+        values = [name for name in ("Ada", "Grace") if name.startswith(argument.value) and name != excluded]
+        return types.Completion(values=values, total=len(values), has_more=False)
+    return None
 
 
 @mcp.tool()
@@ -131,6 +175,22 @@ async def main(mode: str, revision: str) -> None:
             ]
             assert exchange[-1]["headers"]["mcp-protocol-version"] == revision
             capturing = False
+            async with Client(url, mode="auto" if modern else "legacy") as client:
+                first = await client.list_resources()
+                assert first.next_cursor == "second"
+                second = await client.list_resources(cursor=first.next_cursor)
+                assert str(second.resources[0].uri) == "test://second"
+                assert (await client.read_resource("test://second")).contents[0].text == "second resource"
+                assert (await client.list_resource_templates()).resource_templates[0].name == "greeting_resource"
+                assert (await client.list_prompts()).prompts[0].name == "greet"
+                prompt = await client.get_prompt("greet", {"name": "Ada"})
+                assert prompt.messages[0].content.text == "Please greet Ada."
+                result = await client.complete(
+                    types.PromptReference(name="greet"),
+                    {"name": "name", "value": ""},
+                    context_arguments={"excluded": "Ada"},
+                )
+                assert result.completion.values == ["Grace"]
             print(json.dumps({"url": url, "exchange": exchange}), flush=True)
             await asyncio.to_thread(sys.stdin.buffer.read, 1)
         finally:
