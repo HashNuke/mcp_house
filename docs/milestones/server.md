@@ -52,3 +52,19 @@ the Elixir endpoint, checks discovery, listing and the exact echo result, and
 shuts down the listener. Run `mix lint` and `mix test`. JSON responses are
 sufficient for this first tool. Add streaming tools, resources and prompts in
 separate milestones as their public APIs and acceptance tests are defined.
+
+## Completion record
+
+Completed on 2026-12-03. Run `scripts/verify-server` from a clean checkout.
+The pinned client's automatic probe negotiated `2026-07-28` and observed
+the configured server identity, echo schema and exact echo text. A second
+tool exercised a Unicode routing header and a structured JSON result.
+
+The same command runs 29 selected cases from the SDK's
+`tests/server/test_streamable_http_modern.py` against a live Elixir listener.
+Only the upstream HTTP client factory is replaced. The test bodies and
+assertions come from the pinned SDK checkout. The full Python server suite
+also passed against its own Python implementation (1,366 tests).
+
+The Plug and Phoenix mount examples are in the [README](../../README.md#serve-an-mcp-tool).
+Both implementation checkpoints received GPT Astra xhigh review.
