@@ -15,9 +15,11 @@ Turn functions in your Elixir app into tools that AI clients can call through th
 
 The HTTP server enables all three revisions by default. Use `:protocol_versions` to restrict an individual mount.
 
-- ✅ **`2026-07-28`** — server and client · stateless requests
-- ✅ **`2025-11-25`** — server and client · initialize handshake
-- ✅ **`2025-06-18`** — server only · initialize handshake
+| Protocol version | Server | Client | Features introduced in this revision (highlights) |
+| --- | :---: | :---: | --- |
+| [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) | ✅ | ✅ | • Send requests without an initialization handshake.<br>• Discover server capabilities with `server/discover`.<br>• Route HTTP requests using headers for the method, tool name, and selected arguments. |
+| [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/changelog) | ✅ | ✅ | • Discover authorization servers via OpenID Connect.<br>• Poll a tool’s event stream when the server disconnects between updates. |
+| [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/changelog) | ✅ | — | • Return structured data from tools.<br>• Send the negotiated protocol version in the HTTP headers of follow-up requests. |
 
 ## Installation
 
