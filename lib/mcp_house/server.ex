@@ -43,6 +43,7 @@ defmodule McpHouse.Server do
   """
   @behaviour Plug
   import Plug.Conn
+  alias McpHouse.Server.Execution
   alias McpHouse.Server.Handshake
   alias McpHouse.Server.Headers
   alias McpHouse.Server.Transport
@@ -87,6 +88,7 @@ defmodule McpHouse.Server do
     %{
       info: %{name: Keyword.fetch!(opts, :name), version: Keyword.fetch!(opts, :version)},
       protocol: Handshake.configure(opts),
+      handler_timeout: Execution.timeout!(Keyword.get(opts, :handler_timeout, :infinity)),
       origins: Keyword.get(opts, :allowed_origins, []),
       tools: registry,
       visible?: Keyword.get(opts, :tool_visible?),
@@ -102,14 +104,23 @@ defmodule McpHouse.Server do
     })
   end
 
-  defp prepare_tool(%{
-         name: name,
-         description: desc,
-         input_schema: %{"type" => "object"} = schema,
-         handler: handler
-       })
+  defp prepare_tool(
+         %{
+           name: name,
+           description: desc,
+           input_schema: %{"type" => "object"} = schema,
+           handler: handler
+         } = tool
+       )
        when is_binary(name) and is_binary(desc) and is_function(handler, 2) do
-    {name, %{headers: Headers.compile(schema), validator: JSV.build!(schema), handler: handler}}
+    {name,
+     %{
+       headers: Headers.compile(schema),
+       validator: JSV.build!(schema),
+       handler: handler,
+       timeout:
+         if(Map.has_key?(tool, :handler_timeout), do: Execution.timeout!(tool.handler_timeout))
+     }}
   end
 
   @doc """
@@ -202,7 +213,21 @@ defmodule McpHouse.Server do
   end
 
   defp respond(conn, opts, id, method, params, profile) do
-    case dispatch(method, params, conn, opts, profile) do
+    timeout = timeout_for(method, params, opts)
+
+    result =
+      Execution.run(conn, timeout, operation(method), fn context ->
+        dispatch(method, params, context, opts, profile)
+      end)
+
+    case result do
+      :timeout ->
+        json(conn, 500, %{
+          jsonrpc: "2.0",
+          id: id,
+          error: %{code: -32_603, message: "Handler timed out", data: %{type: "handler_timeout"}}
+        })
+
       {:ok, result} ->
         result =
           if profile == :modern,
@@ -215,6 +240,25 @@ defmodule McpHouse.Server do
         error(conn, id, status, code, msg)
     end
   end
+
+  @doc "Milliseconds left in the current handler execution, or `:infinity`."
+  def remaining_time(%Plug.Conn{assigns: assigns}),
+    do: Execution.remaining(Map.get(assigns, :mcp_deadline, :infinity))
+
+  defp timeout_for("tools/call", %{"name" => name}, opts) do
+    case opts.tools do
+      %{^name => %{timeout: timeout}} when not is_nil(timeout) -> timeout
+      _ -> opts.handler_timeout
+    end
+  end
+
+  defp timeout_for(_, _, opts), do: opts.handler_timeout
+
+  defp operation("tools/call"), do: :call
+  defp operation("tools/list"), do: :list
+  defp operation("ping"), do: :ping
+  defp operation("server/discover"), do: :discover
+  defp operation(_), do: :unknown
 
   defp dispatch("ping", _, _, _, :handshake), do: {:ok, %{}}
 

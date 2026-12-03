@@ -28,6 +28,7 @@ defmodule McpHouse.MixProject do
   defp deps do
     [
       {:plug, "~> 1.16"},
+      {:telemetry, "~> 1.0"},
       {:jason, "~> 1.4"},
       {:jsv, "~> 0.28.2"},
       {:mint, "~> 1.7"},
