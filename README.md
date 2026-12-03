@@ -6,8 +6,9 @@ clients for Elixir.
 McpHouse is meant to drop into any Plug application, including Phoenix,
 so a project can expose MCP servers and talk to MCP servers.
 
-> The Streamable HTTP server supports MCP revision `2026-07-28`. The client
-> supports revisions `2026-07-28` and `2025-11-25`.
+> The Streamable HTTP server defaults to `2026-07-28` and supports opt-in
+> `2025-11-25` and `2025-06-18` handshakes. The client supports `2026-07-28`
+> and `2025-11-25`.
 
 ## Installation
 

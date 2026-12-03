@@ -1,7 +1,8 @@
 defmodule McpHouse.Server.SessionStore.Memory do
   @moduledoc """
-  Host-supervised, node-local session store. Add `{__MODULE__, name: MyApp.Sessions}`
-  to the host supervision tree (using this module's full name). A restart
+  Host-supervised, node-local session store. Add
+  `{McpHouse.Server.SessionStore.Memory, name: MyApp.Sessions}`
+  to the host supervision tree. A restart
   forgets all sessions. Configure `:sweep_interval` in milliseconds to change
   how often expired records are reclaimed; expiry is enforced at every access.
   """
