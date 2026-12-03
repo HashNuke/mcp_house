@@ -7,6 +7,9 @@ defmodule McpHouse.Client.Limits do
             sse_stream_bytes: 33_554_432,
             setup_timeout: nil,
             cleanup_timeout: nil,
+            dns_timeout: nil,
+            connect_timeout: nil,
+            stream_handshake_timeout: nil,
             stream_idle_timeout: 60_000
 
   def setup_timeout(limits, timeout), do: limits.setup_timeout || timeout

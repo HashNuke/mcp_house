@@ -242,6 +242,147 @@ defmodule McpHouse.ClientLimitsTest do
     assert {:error, :timeout} = Client.await(subscription, 200)
   end
 
+  test "a stalled session GET times out waiting for headers before the setup deadline" do
+    owner = self()
+
+    url =
+      legacy(fn conn, nil ->
+        send(owner, :waiting_for_headers)
+        Process.sleep(400)
+        send_resp(conn, 405, "")
+      end)
+
+    assert {:ok, client} =
+             Client.connect(url,
+               protocol_version: "2025-11-25",
+               limits: [stream_handshake_timeout: 100, setup_timeout: 2_000]
+             )
+
+    assert {:ok, stream} =
+             Client.open_session_stream(client, on_ready: fn -> send(owner, :ready) end)
+
+    assert_receive :waiting_for_headers, 1_000
+    assert {:error, :timeout} = Client.await(stream, 300)
+    refute_received :ready
+  end
+
+  test "response recovery caps the GET header wait without replaying a tool POST" do
+    owner = self()
+
+    url =
+      legacy(fn
+        conn, %{"method" => "tools/call"} ->
+          send(owner, :posted)
+          stream(conn, "id: cursor\nretry: 0\n\n")
+
+        %{method: "GET"} = conn, nil ->
+          send(owner, {:cursor, get_req_header(conn, "last-event-id")})
+          Process.sleep(400)
+          send_resp(conn, 405, "")
+      end)
+
+    assert {:ok, client} =
+             Client.connect(url,
+               protocol_version: "2025-11-25",
+               limits: [stream_handshake_timeout: 100]
+             )
+
+    assert {:error, {:outcome_unknown, :timeout}} =
+             Client.call_tool(client, "mutating", %{}, timeout: 2_000, submission_errors: true)
+
+    assert_received :posted
+    assert_received {:cursor, ["cursor"]}
+    refute_received :posted
+  end
+
+  test "interim response headers do not complete the standalone stream handshake" do
+    owner = self()
+
+    url =
+      legacy(fn conn, nil ->
+        conn = inform(conn, 103, [])
+        send(owner, {:early_hints, self()})
+
+        receive do
+          :open -> stream(conn, ": open\n\n")
+        after
+          2_000 -> send_resp(conn, 405, "")
+        end
+      end)
+
+    {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+    {:ok, listener} = Client.open_session_stream(client, on_ready: fn -> send(owner, :ready) end)
+    assert_receive {:early_hints, peer}, 500
+    assert {:error, :await_timeout} = Client.await(listener, 50)
+    refute_received :ready
+    send(peer, :open)
+    assert_receive :ready, 500
+    assert :ok = Client.cancel(listener)
+  end
+
+  test "malformed stream and retirement options fail before any transport operation" do
+    {:ok, client} =
+      Client.connect(legacy(fn conn, nil -> send_resp(conn, 405, "") end),
+        protocol_version: "2025-11-25"
+      )
+
+    for opts <- [nil, [:invalid], %{timeout: 1}] do
+      assert {:error, :invalid_stream_options} = Client.open_session_stream(client, opts)
+      assert {:error, :invalid_cleanup_options} = Client.close(client, opts)
+    end
+  end
+
+  test "a successful HTTP status with a JSON body cannot open a standalone SSE stream" do
+    url =
+      legacy(fn conn, nil ->
+        conn |> put_resp_content_type("application/json") |> send_resp(200, "{}")
+      end)
+
+    {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+    {:ok, stream} = Client.open_session_stream(client)
+    assert {:error, :invalid_response} = Client.await(stream)
+  end
+
+  test "dial workers leave no exit messages in a trapping host process" do
+    Process.flag(:trap_exit, true)
+    url = modern(fn conn, request -> json(conn, request, %{"tools" => []}) end)
+    {:ok, client} = Client.connect(url, limits: [connect_timeout: 1_000])
+    assert {:ok, _} = Client.list_tools(client)
+    refute_receive {:EXIT, _, :normal}, 100
+  end
+
+  test "a declined standalone GET signals 405 on receipt of headers" do
+    owner = self()
+
+    url =
+      legacy(fn conn, nil ->
+        conn = conn |> put_resp_content_type("application/json") |> send_chunked(405)
+        send(owner, :declined)
+        Process.sleep(500)
+        conn
+      end)
+
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+
+    assert {:ok, stream} =
+             Client.open_session_stream(client, on_ready: fn -> send(owner, :ready) end)
+
+    assert_receive :declined, 1_000
+    assert {:error, {:http, 405}} = Client.await(stream, 300)
+    refute_received :ready
+  end
+
+  test "listing tools uses the caller's remaining budget for the page" do
+    url =
+      modern(fn conn, request ->
+        Process.sleep(350)
+        json(conn, request, %{"tools" => []})
+      end)
+
+    assert {:ok, client} = Client.connect(url)
+    assert {:error, :timeout} = Client.list_tools(client, timeout: 80)
+  end
+
   defp legacy(handler) do
     listen(fn
       conn, %{"method" => "initialize"} = request ->

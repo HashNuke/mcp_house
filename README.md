@@ -374,7 +374,9 @@ HTTPS and public destination addresses. Set options inside the
 to approve the endpoint before DNS resolution. A custom resolver can return
 IPv4 and IPv6 tuples. McpHouse validates the results before connecting and
 preserves the original hostname for TLS and HTTP. Set `:allow_address`
-inside the same list when the host needs to allow specific private addresses.
+inside the same list to define the HTTPS address policy. A callback can use
+`McpHouse.Client.NetworkPolicy.public_address?(ip)` alongside an exception for
+an exact host and address pair.
 Pass the same policy to OAuth discovery to cover its metadata and token requests.
 
 Use `headers:` for static custom headers and `request_headers:` for a unary
@@ -385,9 +387,15 @@ endpoint, HTTP method, RPC method, session ID, monotonic deadline, and
 request purpose. For retirement traffic, supply a separate `cleanup_headers:`
 provider that grants use of existing credentials. This covers session DELETE,
 legacy cancellation, and unsubscribe, including recovery of a cleanup response.
+A host can pass a one-use permission with `Client.close(client, context: grant,
+timeout: remaining_ms)`. The configured cleanup provider receives it under
+`:cleanup_context` and can atomically claim it before returning headers.
 
 The HTTP `:timeout` applies to the whole operation, including SSE recovery.
-Set `:limits` to tune setup, cleanup, and listener idle timeouts and the
+For example, `limits: [dns_timeout: 1000, connect_timeout: 5000,
+stream_handshake_timeout: 15000]` caps resolution, dialing and waiting for
+stream GET response headers inside that deadline. Set setup, cleanup, and
+listener idle timeouts through the same list. It also controls the
 request, response, SSE frame, and aggregate SSE stream byte limits. The client
 accepts identity encoding. See `McpHouse.Client.connect/2` for option names and
 defaults.
@@ -406,6 +414,22 @@ client stopped before attempting a write, `:remote_error` for a correlated
 JSON-RPC error, and `:outcome_unknown` when a write may have reached the server.
 The same option applies to the terminal result returned by `await/2` after
 cancellation.
+
+On the 2025 Streamable HTTP revisions, use `Client.open_session_stream/2` to
+receive unsolicited notifications, including from tools-only servers. A
+short-lived connection check can simply list tools and close. A long-lived
+owner can start the GET and observe readiness through a callback.
+
+```elixir
+owner = self()
+{:ok, stream} = Client.open_session_stream(client,
+  on_ready: fn -> send(owner, :stream_ready) end,
+  on_notification: fn message -> send(owner, {:mcp_notification, message}) end
+)
+```
+
+The owner can cancel and await the stream before retiring the session.
+`{:error, {:http, 405}}` from `await/2` means the peer declined this optional GET.
 
 Use `Client.subscribe/4` for HTTP change events. Pass a filter such as
 `%{"toolsListChanged" => true}` and an event callback. The `:on_ready`

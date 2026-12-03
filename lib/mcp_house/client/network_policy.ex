@@ -1,10 +1,15 @@
 defmodule McpHouse.Client.NetworkPolicy do
-  @moduledoc false
+  @moduledoc """
+  Address policy for outbound HTTP connections. Use `public_address?/1` in a
+  host-supplied `:allow_address` callback to extend the default HTTPS policy
+  with exceptions scoped to particular endpoint and address pairs.
+  """
 
   import Bitwise
 
   @options [:resolver, :allow_endpoint, :allow_address, :allow_loopback_http, :cacerts]
 
+  @doc false
   def targets(%URI{host: host}, nil), do: {:ok, [host], []}
 
   def targets(%URI{host: host} = endpoint, opts) when is_list(opts) do
@@ -65,6 +70,13 @@ defmodule McpHouse.Client.NetworkPolicy do
     end
   end
 
+  @doc false
+  def resolved_targets(%URI{host: host}, nil) do
+    with {:ok, addresses} <- resolve(host, []), do: {:ok, addresses, []}
+  end
+
+  def resolved_targets(endpoint, opts), do: targets(endpoint, opts)
+
   defp resolve(host, opts) do
     resolver = Keyword.get(opts, :resolver, &default_resolver/1)
 
@@ -107,7 +119,7 @@ defmodule McpHouse.Client.NetworkPolicy do
 
   defp allowed?(address, endpoint, opts) do
     case opts[:allow_address] do
-      nil -> public?(address)
+      nil -> public_address?(address)
       allow when is_function(allow, 2) -> allow.(endpoint, address) == true
       _ -> false
     end
@@ -120,6 +132,16 @@ defmodule McpHouse.Client.NetworkPolicy do
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
   defp loopback?(_address), do: false
+
+  @doc """
+  Returns whether an IP tuple passes the built-in public HTTPS address policy.
+
+      iex> McpHouse.Client.NetworkPolicy.public_address?({93, 184, 215, 14})
+      true
+      iex> McpHouse.Client.NetworkPolicy.public_address?({10, 0, 0, 1})
+      false
+  """
+  def public_address?(address), do: :inet.is_ip_address(address) and public?(address)
 
   defp public?({first, _, _, _}) when first in [0, 10, 127] or first >= 224, do: false
   defp public?({100, second, _, _}) when second in 64..127, do: false

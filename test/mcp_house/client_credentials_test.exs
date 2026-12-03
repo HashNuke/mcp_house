@@ -69,6 +69,46 @@ defmodule McpHouse.ClientCredentialsTest do
     refute_receive {^marker, _method, _headers}
   end
 
+  test "a larger aggregate budget carries saved bearer and custom fields intact" do
+    {url, marker} = endpoint()
+    token = String.duplicate("x", 8192)
+    fields = [{"mcp-example", "first\tsecond"}, {"x-large", String.duplicate("y", 8192)}]
+
+    assert {:ok, _} =
+             Client.connect(url, bearer_token: token, headers: fields, header_max_bytes: 32_768)
+
+    assert_received {^marker, "server/discover", wire}
+    assert {"authorization", "Bearer " <> token} in wire
+    assert Enum.all?(fields, &(&1 in wire))
+  end
+
+  test "a host can budget exactly 32 maximal saved fields at the wire" do
+    {url, marker} = endpoint()
+    value = String.duplicate("x", 8192)
+    fields = for i <- 1..32, do: {String.pad_leading(to_string(i), 128, "h"), value}
+    budget = 32 * (128 + 8192 + 4)
+
+    assert {:error, :invalid_credential_headers} =
+             Client.connect(url, headers: fields, header_max_bytes: budget - 1)
+
+    assert {:ok, _client} = Client.connect(url, headers: fields, header_max_bytes: budget)
+    assert_received {^marker, "server/discover", wire}
+    assert Enum.all?(fields, &(&1 in wire))
+  end
+
+  test "protocol fields are reserved even when absent from the current wire headers" do
+    {url, marker} = endpoint()
+
+    for name <-
+          ~w(Accept Accept-Encoding Content-Type Content-Length Host Last-Event-ID MCP-Method
+                   MCP-Name MCP-Session-ID MCP-Protocol-Version MCP-Param-Example) do
+      assert {:error, :invalid_credential_headers} =
+               Client.connect(url, protocol_version: "2025-11-25", headers: [{name, "override"}])
+    end
+
+    refute_received {^marker, _, _}
+  end
+
   test "uses a separate cleanup grant and never calls the live provider for DELETE" do
     {url, marker} = endpoint()
     owner = self()
@@ -106,6 +146,59 @@ defmodule McpHouse.ClientCredentialsTest do
     assert_received {^marker, "DELETE", headers}
     assert {"authorization", "Bearer snapshot"} in headers
     refute_received {:live, :cleanup}
+  end
+
+  test "close forwards a one-use context to its configured cleanup provider within the caller budget" do
+    {url, marker} = endpoint()
+    permission = make_ref()
+    owner = self()
+    used = :atomics.new(1, [])
+
+    grant = fn
+      %{cleanup_context: ^permission, deadline: deadline, http_method: "DELETE"} ->
+        send(owner, {:close_budget, deadline - System.monotonic_time(:millisecond)})
+
+        if :atomics.add_get(used, 1, 1) == 1,
+          do: {:ok, [{"authorization", "Bearer close"}]},
+          else: {:error, :used}
+
+      _ ->
+        {:error, :denied}
+    end
+
+    {:ok, client} = Client.connect(url, protocol_version: "2025-11-25", cleanup_headers: grant)
+    assert {:error, {:cleanup_denied, :denied}} = Client.close(client, context: make_ref())
+    assert :ok = Client.close(client, context: permission, timeout: 500)
+    assert_received {:close_budget, remaining}
+    assert remaining in 1..500
+    assert {:error, {:cleanup_denied, :used}} = Client.close(client, context: permission)
+    assert_received {^marker, "DELETE", headers}
+    assert {"authorization", "Bearer close"} in headers
+    refute_received {^marker, "DELETE", _}
+  end
+
+  test "explicit close context requires a cleanup provider and ordinary close retains its budget" do
+    {url, marker} = endpoint()
+    {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+    assert {:error, :cleanup_grant_required} = Client.close(client, context: :claim)
+    refute_received {^marker, "DELETE", _}
+
+    owner = self()
+
+    {:ok, client} =
+      Client.connect(url,
+        protocol_version: "2025-11-25",
+        timeout: 500,
+        limits: [cleanup_timeout: 2_500],
+        cleanup_headers: fn context ->
+          send(owner, {:budget, context.deadline - System.monotonic_time(:millisecond)})
+          {:ok, []}
+        end
+      )
+
+    assert :ok = Client.close(client)
+    assert_received {:budget, budget}
+    assert budget > 500
   end
 
   test "redacts malformed or failed header providers before submission" do

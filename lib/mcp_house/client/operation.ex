@@ -1,9 +1,10 @@
 defmodule McpHouse.Client.Operation do
   @moduledoc """
-  A handle for an asynchronous tool call or subscription.
+  A handle for an asynchronous tool call, session stream or subscription.
 
   `McpHouse.Client.start_tool_call/4` returns this handle directly.
-  `McpHouse.Client.subscribe/4` returns it in an `{:ok, operation}` tuple.
+  `McpHouse.Client.open_session_stream/2` and `McpHouse.Client.subscribe/4` return it
+  in an `{:ok, operation}` tuple.
   The process that starts the operation owns its lifetime. Use `await/2`
   to collect its result and `cancel/1` to request cancellation. These
   functions are also available through `McpHouse.Client`.

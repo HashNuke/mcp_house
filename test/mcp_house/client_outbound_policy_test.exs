@@ -274,6 +274,7 @@ defmodule McpHouse.ClientOutboundPolicyTest do
 
     assert :ok = Client.cancel(operation)
     assert {:error, {:outcome_unknown, :cancelled}} = Client.await(operation)
+    send(peer.pid, :retire_socket)
     assert {:cancelled_wire, ^id} = Task.await(peer)
   end
 
@@ -339,6 +340,9 @@ defmodule McpHouse.ClientOutboundPolicyTest do
   defp partial_response(:cancel, listener, tool_socket) do
     {socket, %{"method" => "notifications/cancelled", "params" => params}} = raw_request(listener)
     raw_response(socket, "202 Accepted", "")
+    # Keep the original connection open until cancellation has stopped the call.
+    # An immediate peer close races cancellation with a separate transport error.
+    assert_receive :retire_socket, 3_000
     :gen_tcp.close(tool_socket)
     {:cancelled_wire, params["requestId"]}
   end

@@ -147,6 +147,84 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
              ]
   end
 
+  test "a tools-only peer can decline the GET while the session continues" do
+    {port, url} = start_peer(["tools-only"])
+    {:ok, client} = Client.connect(url, protocol_version: @revision)
+    owner = self()
+    {:ok, stream} = Client.open_session_stream(client, on_ready: fn -> send(owner, :ready) end)
+    assert {:error, {:http, 405}} = Client.await(stream)
+    refute_received :ready
+    assert {:ok, _} = Client.list_tools(client)
+    assert :ok = Client.close(client)
+    assert Port.command(port, "\n")
+    {records, statuses} = collect_until_exit(port, [])
+
+    assert [get] =
+             Enum.filter(Enum.zip(records, statuses), fn {r, _} -> r["http_method"] == "GET" end)
+
+    assert {%{"session" => id, "accept" => "text/event-stream"}, 405} = get
+    assert id == client.session_id
+  end
+
+  test "independent owners can listen on tools-only sessions" do
+    {port, url} = start_peer(["session-stream"])
+    parent = self()
+
+    clients =
+      for _ <- 1..2 do
+        {:ok, client} =
+          Client.connect(url,
+            protocol_version: @revision,
+            headers: [{"mcp-example", "one\ttwo"}],
+            cleanup_headers: fn _ -> {:ok, []} end,
+            limits: [dns_timeout: 500, connect_timeout: 1_000, stream_handshake_timeout: 2_000]
+          )
+
+        assert client.capabilities == %{"tools" => %{}}
+        client
+      end
+
+    [{first, _first_stream}, {second, second_stream}] =
+      for client <- clients do
+        owner =
+          spawn(fn ->
+            {:ok, stream} =
+              Client.open_session_stream(client,
+                on_ready: fn -> send(parent, {:ready, client.session_id}) end
+              )
+
+            send(parent, {:listening, self(), stream})
+
+            receive do
+              :stop -> Client.cancel(stream)
+            end
+          end)
+
+        id = client.session_id
+        assert_receive {:ready, ^id}, 3_000
+        assert_receive {:listening, ^owner, stream}
+        {owner, stream}
+      end
+
+    [first_client, second_client] = clients
+    records = read_wire(port, 6, true, [])
+    gets = Enum.filter(records, &(&1["http_method"] == "GET"))
+    assert Enum.map(gets, & &1["session"]) == Enum.map(clients, & &1.session_id)
+    assert Enum.all?(gets, &(&1["version"] == @revision and &1["accept"] == "text/event-stream"))
+    Process.exit(first, :kill)
+    assert peer_message(port) == %{"stream_closed" => first_client.session_id}
+    assert {:error, :await_timeout} = Client.await(second_stream, 0)
+    assert {:ok, _} = Client.list_tools(List.last(clients))
+    assert [%{"rpc_method" => "tools/list"}] = read_wire(port, 1, true, [])
+    send(second, :stop)
+    assert peer_message(port) == %{"stream_closed" => second_client.session_id}
+    for client <- clients, do: assert(:ok == Client.close(client))
+    assert Port.command(port, "\n")
+    {retirements, statuses} = collect_until_exit(port, [])
+    assert Enum.map(retirements, & &1["http_method"]) == ["DELETE", "DELETE"]
+    assert Enum.all?(statuses, &(&1 in 200..299))
+  end
+
   test "tools-only fork contract keeps activations independent and never resubmits after a refused resume" do
     {port, url} = start_peer(["tools-only"])
     {:ok, first} = Client.connect(url, protocol_version: @revision)

@@ -2,6 +2,7 @@ defmodule McpHouse.Client.HTTP do
   @moduledoc false
 
   alias McpHouse.Client.{Deadline, Limits, NetworkPolicy, SSE}
+  alias McpHouse.Client.HTTP.Dial
   alias Mint.HTTP
   alias Plug.Conn.Utils
 
@@ -36,6 +37,7 @@ defmodule McpHouse.Client.HTTP do
       dispatched: Keyword.get(opts, :on_dispatched),
       on_open: Keyword.get(opts, :on_open),
       long_lived: Keyword.get(opts, :long_lived),
+      header_deadline: nil,
       stream_ready: false,
       on_frame: opts[:on_frame],
       batches: opts[:batches],
@@ -67,7 +69,7 @@ defmodule McpHouse.Client.HTTP do
     result =
       with :ok <- check_deadline(deadline),
            :ok <- check_size(body_size(body), state.limits, :request_bytes),
-           {:ok, addresses, tls_opts} <- targets(endpoint, state.network_policy, deadline),
+           {:ok, addresses, tls_opts} <- targets(endpoint, state, deadline),
            {:ok, wire_headers} <- prepare_headers(state, headers, deadline) do
         endpoint
         |> request_once(
@@ -87,13 +89,19 @@ defmodule McpHouse.Client.HTTP do
     |> maybe_resume(endpoint, headers, response, deadline)
   end
 
-  defp targets(endpoint, nil, _deadline), do: NetworkPolicy.targets(endpoint, nil)
+  defp targets(
+         endpoint,
+         %{network_policy: nil, limits: %{dns_timeout: nil, connect_timeout: nil}},
+         _deadline
+       ),
+       do: NetworkPolicy.targets(endpoint, nil)
 
-  defp targets(endpoint, policy, deadline) do
-    Deadline.run(deadline, fn -> NetworkPolicy.targets(endpoint, policy) end, {
-      :error,
-      {:network_policy, :policy_failed}
-    })
+  defp targets(endpoint, state, deadline) do
+    Deadline.run(
+      Deadline.cap(deadline, state.limits.dns_timeout),
+      fn -> NetworkPolicy.resolved_targets(endpoint, state.network_policy) end,
+      {:error, {:network_policy, :policy_failed}}
+    )
   end
 
   defp prepare_headers(%{request_context: %{purpose: :cleanup}}, headers, _deadline),
@@ -122,7 +130,10 @@ defmodule McpHouse.Client.HTTP do
   defp maybe_resume_after_disconnect(result, _state), do: result
 
   defp request_once(endpoint, method, headers, body, response, deadline, state, targets) do
-    with {:ok, conn} <- connect(endpoint, targets, deadline) do
+    connect_deadline = Deadline.cap(deadline, state.limits.connect_timeout)
+    dial = fn -> connect(endpoint, targets, connect_deadline, state.limits.connect_timeout) end
+
+    exchange = fn conn ->
       try do
         with {:ok, headers} <- finalize_headers(state, headers, deadline),
              :ok <- admit_request(state, deadline),
@@ -132,6 +143,12 @@ defmodule McpHouse.Client.HTTP do
       after
         HTTP.close(conn)
       end
+    end
+
+    if state.bounded_callbacks or not is_nil(state.network_policy) or state.limits != %Limits{} do
+      Dial.run(connect_deadline, dial, exchange)
+    else
+      with {:ok, conn} <- dial.(), do: exchange.(conn)
     end
   end
 
@@ -151,32 +168,43 @@ defmodule McpHouse.Client.HTTP do
     end
   end
 
-  defp connect(endpoint, {[address | rest], tls_opts}, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
+  defp connect(endpoint, {[address | rest], tls_opts}, deadline, phase_limit) do
+    case Deadline.remaining(deadline) do
+      0 ->
+        {:error, :timeout}
 
-    if remaining > 0,
-      do: dial(endpoint, address, rest, tls_opts, deadline, remaining),
-      else: {:error, :timeout}
+      remaining ->
+        timeout = if phase_limit, do: max(div(remaining, length(rest) + 1), 1), else: remaining
+
+        case dial(endpoint, address, tls_opts, timeout) do
+          {:error, _} when rest != [] ->
+            connect(endpoint, {rest, tls_opts}, deadline, phase_limit)
+
+          result ->
+            result
+        end
+    end
   end
 
-  defp dial(endpoint, address, rest, tls_opts, deadline, remaining) do
+  defp dial(endpoint, address, tls_opts, timeout) do
     scheme = if endpoint.scheme == "https", do: :https, else: :http
     tls_opts = if scheme == :https, do: tls_opts, else: []
 
     transport_opts =
-      [timeout: remaining, send_timeout: remaining, send_timeout_close: true] ++ tls_opts
+      [timeout: timeout, send_timeout: timeout, send_timeout_close: true] ++ tls_opts
 
     transport_opts =
-      if is_tuple(address) and tuple_size(address) == 8,
-        do: [inet6: true, inet4: false] ++ transport_opts,
-        else: transport_opts
+      case address do
+        {_, _, _, _} -> [inet6: false] ++ transport_opts
+        {_, _, _, _, _, _, _, _} -> [inet6: true, inet4: false] ++ transport_opts
+        _hostname -> transport_opts
+      end
 
     opts = [mode: :passive, hostname: endpoint.host, transport_opts: transport_opts]
 
     case HTTP.connect(scheme, address, endpoint.port, opts) do
       {:ok, conn} -> {:ok, conn}
-      {:error, error} when rest == [] -> transport_error(error)
-      {:error, _error} -> connect(endpoint, {rest, tls_opts}, deadline)
+      {:error, error} -> transport_error(error)
     end
   end
 
@@ -192,6 +220,15 @@ defmodule McpHouse.Client.HTTP do
     case HTTP.request(conn, method, path(endpoint), headers, body) do
       {:ok, conn, ref} ->
         mark_dispatched(state, method, wire_id)
+
+        state =
+          if method == "GET" and response not in [:document, :headers_only],
+            do: %{
+              state
+              | header_deadline: Deadline.cap(deadline, state.limits.stream_handshake_timeout)
+            },
+            else: state
+
         receive_response(conn, ref, response, deadline, state)
 
       {:error, _conn, error} ->
@@ -339,6 +376,9 @@ defmodule McpHouse.Client.HTTP do
   defp handle_event({:status, ref, status}, ref, _id, state),
     do: {:more, %{state | status: status}}
 
+  defp handle_event({:headers, ref, _headers}, ref, _id, %{status: status} = state)
+       when status in 100..199 and status != 101, do: {:more, state}
+
   defp handle_event({:headers, ref, _headers}, ref, {:accepted, _}, %{status: 202}), do: :ok
 
   defp handle_event({:headers, ref, _headers}, ref, :notification, %{status: 202}),
@@ -361,13 +401,19 @@ defmodule McpHouse.Client.HTTP do
        when is_integer(id) and is_binary(session),
        do: {:error, {:http, 404}}
 
-  defp handle_event({:headers, ref, headers}, ref, _id, %{mode: nil} = state) do
-    state = track_initialize_session(state, headers)
+  defp handle_event({:headers, ref, _headers}, ref, :subscription, %{status: status})
+       when status != 200, do: {:error, {:http, status}}
+
+  defp handle_event({:headers, ref, headers}, ref, id, %{mode: nil} = state) do
+    state = track_initialize_session(%{state | header_deadline: nil}, headers)
     {_, content_type} = List.keyfind(headers, "content-type", 0, {nil, ""})
 
     case Utils.media_type(content_type) do
       {:ok, "text", "event-stream", _params} ->
         with {:more, state} <- response_mode(headers, :sse, state), do: open_stream(state)
+
+      _ when id == :subscription ->
+        {:error, :invalid_response}
 
       {:ok, "application", "json", _params} ->
         response_mode(headers, :json, state)
@@ -599,6 +645,7 @@ defmodule McpHouse.Client.HTTP do
 
   defp idle_deadline(state), do: Deadline.from_timeout(state.limits.stream_idle_timeout)
   defp current_deadline(%{stream_ready: true, idle_deadline: deadline}), do: deadline
+  defp current_deadline(%{header_deadline: deadline}) when is_integer(deadline), do: deadline
   defp current_deadline(%{deadline: deadline}), do: deadline
 
   defp optional_stream_callback(_state, nil, _args, result), do: result

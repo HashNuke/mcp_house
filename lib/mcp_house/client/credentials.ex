@@ -5,7 +5,7 @@ defmodule McpHouse.Client.Credentials do
 
   @reserved ~w(accept accept-encoding connection content-encoding content-length content-type expect
                host keep-alive last-event-id proxy-authenticate proxy-authorization proxy-connection
-               te trailer transfer-encoding upgrade)
+               te trailer transfer-encoding upgrade mcp-method mcp-name mcp-protocol-version mcp-session-id)
   @max_headers 64
 
   def new(opts) do
@@ -26,7 +26,8 @@ defmodule McpHouse.Client.Credentials do
     }
   end
 
-  def headers(%{managed: true} = config, _bearer, %{purpose: :cleanup} = context, wire, deadline) do
+  def headers(config, _bearer, %{purpose: :cleanup} = context, wire, deadline)
+      when config.managed or is_map_key(context, :cleanup_context) do
     with {:ok, headers} <- cleanup_headers(config.cleanup, context, deadline),
          :ok <- secure_headers(headers, context.endpoint) do
       validate(headers, wire, config.max_bytes)
@@ -148,9 +149,9 @@ defmodule McpHouse.Client.Credentials do
   defp add_header(_header, _acc), do: {:halt, :invalid}
 
   defp valid_header?(name, normalized, value, names) do
-    normalized not in @reserved and not String.starts_with?(normalized, "mcp-") and
+    normalized not in @reserved and not String.starts_with?(normalized, "mcp-param-") and
       not MapSet.member?(names, normalized) and
       Regex.match?(~r/\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\z/, name) and
-      Regex.match?(~r/\A[\x20-\x7e]*\z/, value)
+      Regex.match?(~r/\A[\x09\x20-\x7e]*\z/, value)
   end
 end

@@ -25,7 +25,7 @@ class ToolsOnlyServer(Server):
 
 async def main():
     assert version("mcp") == "2.3.0"
-    tools_only = sys.argv[1:] in (["tools-only"], ["hold-resume"])
+    tools_only = sys.argv[1:] in (["tools-only"], ["hold-resume"], ["session-stream"])
     peer = mcp
     if tools_only:
         sys.path.insert(0, str(Path(sdk.__file__).resolve().parents[2]))
@@ -49,6 +49,11 @@ async def main():
             return
 
         headers = dict(scope["headers"])
+        if sys.argv[1:] == ["session-stream"]:
+            if scope["method"] == "DELETE":
+                assert b"mcp-example" not in headers
+            else:
+                assert headers[b"mcp-example"] == b"one\ttwo"
         initial_messages = []
         rpc = {}
 
@@ -80,6 +85,7 @@ async def main():
                         "id": rpc.get("id"),
                         "cancelled_id": params.get("requestId"),
                         "tool": params.get("name"),
+                        "accept": headers.get(b"accept", b"").decode(),
                         "profile": headers.get(b"x-test-profile", b"").decode(),
                         "version": headers.get(b"mcp-protocol-version", b"").decode(),
                         "session": headers.get(b"mcp-session-id", b"").decode(),
@@ -102,11 +108,13 @@ async def main():
                 pass
             print(json.dumps({"wire": {"disconnected_resume": headers[b"mcp-session-id"].decode()}}), flush=True)
             return
-        if tools_only and scope["method"] == "GET":
+        if sys.argv[1:] == ["tools-only"] and scope["method"] == "GET":
             await record_response({"type": "http.response.start", "status": 405, "headers": [(b"allow", b"POST, DELETE")]})
             await record_response({"type": "http.response.body", "body": b""})
             return
         await app(scope, receive_with_initial_message, record_response)
+        if sys.argv[1:] == ["session-stream"] and scope["method"] == "GET":
+            print(json.dumps({"stream_closed": headers[b"mcp-session-id"].decode()}), flush=True)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

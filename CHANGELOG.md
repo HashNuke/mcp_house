@@ -4,6 +4,9 @@
 
 ### Added
 
+- Open an owner-bound 2025 Streamable HTTP session stream with `Client.open_session_stream/2`, including on tools-only servers. Set DNS, TCP/TLS connect and stream header timeouts inside the operation budget, and compose destination checks with the default public address predicate.
+- Bound individual tool listings and session DELETEs and pass a one-use grant to the configured cleanup provider with `Client.close/2`. Custom credential headers can carry horizontal tabs and noncolliding MCP extension names within the configured aggregate byte limit.
+
 - Protect an MCP mount with a host bearer-token verifier, publish path-specific OAuth resource metadata, and identify missing permissions with a Bearer challenge.
 
 - Serve paginated resources, URI templates, and prompts from Plug and Phoenix mounts. Host callbacks can authorize individual reads and renders, return text or binary content, and render prompts with required arguments. Execution telemetry identifies each catalog operation.

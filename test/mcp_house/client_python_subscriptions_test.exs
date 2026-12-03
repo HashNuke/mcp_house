@@ -49,6 +49,30 @@ defmodule McpHouse.ClientPythonSubscriptionsTest do
     end
   end
 
+  test "an unfiltered session listener delivers notifications and shares the subscription lease" do
+    {_port, %{"url" => url}} = start_peer()
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+    owner = self()
+
+    assert {:ok, stream} =
+             Client.open_session_stream(client,
+               on_ready: fn -> send(owner, :ready) end,
+               on_notification: &send(owner, {:notice, &1})
+             )
+
+    assert_receive :ready, 2_000
+
+    assert {:ok, duplicate} =
+             Client.subscribe(client, %{"resourcesListChanged" => true}, fn _ -> :ok end)
+
+    assert {:error, :subscription_already_open} = Client.await(duplicate)
+    assert {:ok, _} = Client.call_tool(client, "publish", %{})
+    assert_receive {:notice, %{"method" => "notifications/resources/list_changed"}}, 2_000
+    assert :ok = Client.cancel(stream)
+    assert {:error, :cancelled} = Client.await(stream)
+    assert :ok = Client.close(client)
+  end
+
   test "one legacy listener resumes repeated clean EOFs and cancels a pending resume" do
     {port, %{"url" => url}} = start_peer()
     owner = self()

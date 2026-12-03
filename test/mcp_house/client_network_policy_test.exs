@@ -6,6 +6,18 @@ defmodule McpHouse.ClientNetworkPolicyTest do
   alias McpHouse.Client
   alias McpHouse.Client.OAuth
 
+  defmodule StalledTLS do
+    use ThousandIsland.Handler
+
+    @impl true
+    def handle_data(<<22, _hello::binary>>, _socket, {owner, ref} = state) do
+      send(owner, {ref, :client_hello, self()})
+      {:continue, state}
+    end
+
+    def handle_data(_other, _socket, state), do: {:continue, state}
+  end
+
   test "dials the approved address while keeping the original HTTP authority" do
     {port, owner} = endpoint()
     url = "http://mcp.invalid:#{port}/mcp"
@@ -60,6 +72,29 @@ defmodule McpHouse.ClientNetworkPolicyTest do
     refute_received :read_bearer
   end
 
+  test "a host can extend the default public address check for one HTTPS destination" do
+    alias McpHouse.Client.NetworkPolicy
+    private = {10, 0, 0, 2}
+    public = {0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111}
+    resolver = fn _ -> {:ok, [public, private]} end
+
+    policy = [
+      resolver: resolver,
+      allow_address: fn uri, ip ->
+        NetworkPolicy.public_address?(ip) or (uri.host == "internal.example" and ip == private)
+      end
+    ]
+
+    assert {:ok, [^public, ^private], []} =
+             NetworkPolicy.targets(URI.parse("https://internal.example"), policy)
+
+    assert {:error, {:network_policy, :address_denied}} =
+             NetworkPolicy.targets(URI.parse("https://other.example"), policy)
+
+    refute NetworkPolicy.public_address?({-1, 0, 0, 1})
+    refute NetworkPolicy.public_address?({0x2001, 0xDB8, 0, 0, 0, 0, 0, 1})
+  end
+
   test "rejects a disallowed endpoint before resolution" do
     owner = self()
 
@@ -96,6 +131,187 @@ defmodule McpHouse.ClientNetworkPolicyTest do
     monitor = Process.monitor(pid)
     assert_receive {:DOWN, ^monitor, :process, ^pid, _}
     refute Process.alive?(pid)
+  end
+
+  test "a DNS phase timeout terminates its resolver before the operation expires" do
+    owner = self()
+
+    resolver = fn _host ->
+      send(owner, {:dns, self()})
+      Process.sleep(:infinity)
+    end
+
+    task =
+      Task.async(fn ->
+        Client.connect("https://mcp.invalid/mcp",
+          network_policy: [resolver: resolver],
+          limits: [dns_timeout: 100],
+          timeout: 2_000
+        )
+      end)
+
+    assert_receive {:dns, pid}, 500
+    ref = Process.monitor(pid)
+    assert {:error, :timeout} = Task.await(task, 500)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}
+  end
+
+  test "a slow first address leaves time to dial the next vetted address" do
+    tls = tls_config()
+
+    {port, marker} =
+      endpoint(
+        scheme: :https,
+        ip: {127, 0, 0, 1},
+        thousand_island_options: [transport_options: tls]
+      )
+
+    ipv6 = {0, 0, 0, 0, 0, 0, 0, 1}
+
+    {^port, peer} = stalled_tls(port)
+
+    policy = [
+      resolver: fn _ -> {:ok, [ipv6, {127, 0, 0, 1}]} end,
+      allow_address: fn _, _ -> true end,
+      cacerts: tls[:cacerts]
+    ]
+
+    task =
+      Task.async(fn ->
+        Client.connect("https://mcp.invalid:#{port}/mcp",
+          network_policy: policy,
+          limits: [connect_timeout: 2_000]
+        )
+      end)
+
+    monitor = monitor_handshake(peer)
+    assert {:ok, _client} = Task.await(task, 3_000)
+    assert_received {^marker, "server/discover", _authority}
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 1_000
+  end
+
+  test "dial preparation contains thrown and exited failures without leaking exit messages" do
+    alias McpHouse.Client.{Deadline, HTTP.Dial}
+    Process.flag(:trap_exit, true)
+
+    for connect <- [fn -> throw(:private_detail) end, fn -> exit(:private_detail) end] do
+      assert {:error, :connect_failed} =
+               Dial.run(Deadline.from_timeout(500), connect, fn _ ->
+                 flunk("unexpected request")
+               end)
+    end
+
+    refute_receive {:EXIT, _, _}
+  end
+
+  test "a stalled TLS handshake consumes only the connect phase and closes the socket" do
+    {port, peer} = stalled_tls()
+
+    policy = [cacerts: tls_config()[:cacerts], allow_address: fn _, _ -> true end]
+
+    task =
+      Task.async(fn ->
+        Client.connect("https://[::1]:#{port}/mcp",
+          network_policy: policy,
+          limits: [connect_timeout: 1_000],
+          timeout: 8_000
+        )
+      end)
+
+    monitor = monitor_handshake(peer)
+    assert {:error, :timeout} = Task.await(task, 2_000)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 1_000
+  end
+
+  test "the connect budget covers certificate preparation before the socket is opened" do
+    [ca | _] = tls_config()[:cacerts]
+    policy = [cacerts: List.duplicate(ca, 8_000), allow_address: fn _, _ -> true end]
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+
+    task =
+      Task.async(fn ->
+        Client.connect("https://127.0.0.1:#{port}/mcp",
+          network_policy: policy,
+          limits: [connect_timeout: 15],
+          timeout: 3_000
+        )
+      end)
+
+    assert {:error, :timeout} = Task.await(task, 450)
+    assert {:error, :timeout} = :gen_tcp.accept(listener, 50)
+    :gen_tcp.close(listener)
+  end
+
+  @tag :tmp_dir
+  test "DNS-only limits retain the outer budget while loading system trust", %{tmp_dir: dir} do
+    [ca | _] = tls_config()[:cacerts]
+    pem = :public_key.pem_encode([{:Certificate, ca, :not_encrypted}])
+    path = Path.join(dir, "bundle.pem")
+    File.write!(path, :binary.copy(pem, 8_000))
+
+    # System trust is VM-global and cached on first use.
+    {:ok, peer, _} = :peer.start_link(%{connection: :standard_io, args: [~c"+S", ~c"2"]})
+
+    try do
+      :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
+      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:mcp_house], 15_000)
+
+      :ok =
+        :peer.call(peer, :application, :set_env, [
+          :public_key,
+          :cacerts_path,
+          String.to_charlist(path)
+        ])
+
+      url = "https://127.0.0.1:1/mcp"
+      opts = [timeout: 100, limits: [dns_timeout: 50]]
+
+      for {module, function, extra} <- [
+            {Client, :connect, [protocol_version: "2025-11-25"]},
+            {OAuth, :discover, [issuer: "https://127.0.0.1:1"]}
+          ] do
+        :peer.call(peer, :public_key, :cacerts_clear, [])
+
+        assert {:error, :timeout} =
+                 :peer.call(peer, module, function, [url, opts ++ extra], 5_000)
+      end
+    after
+      :peer.stop(peer)
+    end
+  end
+
+  test "malformed trust material returns a sanitized dial failure to the caller" do
+    caller = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result =
+          Client.connect("https://127.0.0.1:1/mcp",
+            network_policy: [
+              allow_address: fn _, _ -> true end,
+              cacerts: [<<0>>]
+            ]
+          )
+
+        send(caller, {:result, result})
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+    assert_received {:result, {:error, :connect_failed}}
+  end
+
+  test "owner death during a bounded TLS dial closes the pending socket" do
+    {port, peer} = stalled_tls()
+
+    owner =
+      spawn(fn ->
+        Client.connect("https://[::1]:#{port}/mcp", limits: [connect_timeout: 10_000])
+      end)
+
+    monitor = monitor_handshake(peer)
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 1_000
   end
 
   test "cancelling an operation also terminates its active resolver" do
@@ -278,6 +494,28 @@ defmodule McpHouse.ClientNetworkPolicyTest do
     assert {:ok, oauth} = OAuth.discover(issuer <> "/mcp", issuer: issuer, network_policy: policy)
     assert {:error, {:network_policy, :address_denied}} = OAuth.refresh(oauth, "client", "secret")
     assert_received :resolved_token_host
+  end
+
+  defp stalled_tls(port \\ 0) do
+    ref = make_ref()
+
+    peer =
+      start_supervised!(
+        {ThousandIsland,
+         port: port,
+         num_acceptors: 1,
+         transport_options: [:inet6, ip: {0, 0, 0, 0, 0, 0, 0, 1}, ipv6_v6only: true],
+         handler_module: StalledTLS,
+         handler_options: {self(), ref}}
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(peer)
+    {port, ref}
+  end
+
+  defp monitor_handshake(peer) do
+    assert_receive {^peer, :client_hello, handler}, 3_000
+    Process.monitor(handler)
   end
 
   defp tls_config do

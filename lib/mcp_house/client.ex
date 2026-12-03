@@ -105,11 +105,18 @@ defmodule McpHouse.Client do
   `"version"` to identify the host application.
 
   Pass a `:limits` keyword list to tune `:setup_timeout`, `:cleanup_timeout`,
+  `:dns_timeout`, `:connect_timeout`, `:stream_handshake_timeout`,
   `:stream_idle_timeout`, `:request_bytes`, `:response_bytes`, `:sse_frame_bytes`,
   and `:sse_stream_bytes`. Setup defaults to the operation timeout, cleanup
   to at most 5 seconds, and open subscription idle time to 60 seconds. Body
   limits default to 8 MiB per request, 16 MiB per response, 1 MiB per SSE frame,
-  and 32 MiB across an SSE stream and its resumptions.
+  and 32 MiB across an SSE stream and its resumptions. Optional DNS, TCP/TLS
+  connect and stream GET response-header limits are positive milliseconds.
+  Each phase takes at most the remaining setup, request, cleanup or reconnect
+  budget. The DNS limit covers target validation and resolution. A connect
+  limit shares the remaining time among the candidate addresses. Expiry returns
+  `{:error, :timeout}`, subject to submission classification on tool calls. A successful standalone GET
+  switches to the stream idle timeout.
 
   The default `:protocol_version` is `:auto`, which probes 2026-07-28 first.
   Pass a revision string to require that revision. The three 2025 revisions
@@ -124,7 +131,16 @@ defmodule McpHouse.Client do
   `{:ok, headers}` or `{:error, reason}`, where reason is an atom. The client
   validates header names and values and scopes them to the configured endpoint.
   Set `:header_max_bytes` to change the combined credential header limit (8192
-  by default). A `:cleanup_headers` provider separately authorizes retirement
+  by default). The client accepts up to 64 fields and charges the byte lengths
+  of name and value plus four bytes per field. For example, 32 fields with
+  128-byte names and 8192-byte values need a budget of 266368 bytes. A bearer
+  token of 8192 bytes alone needs 8216 bytes. Values accept printable ASCII
+  and internal horizontal tabs. HTTP peers may trim edge whitespace or impose a
+  smaller field limit. Hosts that require exact bytes should reject credentials
+  with leading or trailing whitespace during import. Transport headers, MCP session/version/method/name,
+  the `mcp-param-` family, and case-insensitive duplicates are reserved.
+  Other extension names such as `mcp-example` can carry host credentials.
+  A `:cleanup_headers` provider separately authorizes retirement
   requests with a complete set of existing headers. Use a saved snapshot in
   this provider so it can retire a session without renewing its credentials.
   When using scoped headers, admission, or a bounded bearer provider,
@@ -135,7 +151,8 @@ defmodule McpHouse.Client do
   resolution. An optional unary `:resolver` returns `{:ok, addresses}` with IPv4
   or IPv6 tuples. Every returned address must pass the policy before dialing.
   Supply an `:allow_address` callback of arity two (endpoint URI and address) to define
-  the permitted HTTPS addresses. These callbacks run in a worker process
+  the permitted HTTPS addresses. Use `McpHouse.Client.NetworkPolicy.public_address?/1`
+  to compose the default with endpoint-specific exceptions. These callbacks run in a worker process
   within the request budget. The `:cacerts` option supplies trusted DER CA
   certificates. Set `:allow_loopback_http` to `true` for local test fixtures.
 
@@ -245,18 +262,21 @@ defmodule McpHouse.Client do
   @doc """
   Returns `{:ok, %{"tools" => tools}}` for one page of tools. If the result
   includes a `"nextCursor"`, pass it as `:cursor` to fetch the next page.
+  On HTTP, pass a positive `:timeout` in milliseconds to bound this page.
   Each tool definition can be passed directly to `call_tool/4`.
   """
   def list_tools(%__MODULE__{} = client, opts \\ []) do
-    case request(client, "tools/list", cursor_params(opts), [], %{}) do
-      {:ok, %{"tools" => tools} = result}
-      when client.protocol_version == @revision and is_list(tools) ->
-        {:ok, %{result | "tools" => Enum.filter(tools, &valid_tool?/1)}}
-
-      result ->
-        result
+    with {:ok, client} <- operation_deadline(client, opts),
+         {:ok, page} <- request(client, "tools/list", cursor_params(opts), [], %{}) do
+      filter_tools(client, page)
     end
   end
+
+  defp filter_tools(%{protocol_version: @revision}, %{"tools" => tools} = page)
+       when is_list(tools),
+       do: {:ok, %{page | "tools" => Enum.filter(tools, &valid_tool?/1)}}
+
+  defp filter_tools(_client, page), do: {:ok, page}
 
   @doc """
   Returns `{:ok, page}` with one page of available resources under the
@@ -383,21 +403,32 @@ defmodule McpHouse.Client do
     submission = client.submission || new_submission(client, opts)
 
     result =
-      with {:ok, client} <- tool_deadline(client, opts) do
+      with {:ok, client} <- operation_deadline(client, opts) do
         run_tool_call(%{client | submission: submission}, tool, arguments, opts)
       end
 
     classify_submission(result, submission)
   end
 
-  defp tool_deadline(%{endpoint: %URI{}} = client, opts) do
-    case Keyword.get(opts, :timeout, client.timeout) do
-      timeout when is_integer(timeout) and timeout > 0 -> {:ok, with_deadline(client, timeout)}
-      _ -> {:error, :invalid_timeout}
+  defp operation_deadline(%{endpoint: %URI{}} = client, opts) do
+    case Keyword.fetch(opts, :timeout) do
+      :error ->
+        {:ok, ensure_deadline(client)}
+
+      {:ok, timeout} when is_integer(timeout) and timeout > 0 ->
+        deadline =
+          if client.deadline,
+            do: Deadline.cap(client.deadline, timeout),
+            else: Deadline.from_timeout(timeout)
+
+        {:ok, %{client | deadline: deadline}}
+
+      _ ->
+        {:error, :invalid_timeout}
     end
   end
 
-  defp tool_deadline(client, _opts), do: {:ok, client}
+  defp operation_deadline(client, _opts), do: {:ok, client}
 
   defp run_tool_call(client, tool, arguments, opts) do
     {name, schema} = tool_definition(tool)
@@ -442,6 +473,40 @@ defmodule McpHouse.Client do
       end
     end
   end
+
+  @doc """
+  Opens the optional standalone SSE GET on a negotiated 2025 Streamable HTTP
+  connection. The operation belongs to the calling process. Only one listener
+  (standalone or filtered) can read the same session at a time.
+
+  Pass a zero-arity `:on_ready` callback to observe the first successful SSE
+  handshake and a unary `:on_notification` callback to receive notifications.
+  A returned handle means the operation started. If the peer declines the GET,
+  `await/2` returns `{:error, {:http, 405}}` and other session requests can
+  continue. Use `cancel/1` to stop listening before closing the session.
+
+      iex> client = %McpHouse.Client{endpoint: URI.parse("https://example.com/mcp"),
+      ...>   protocol_version: "2026-07-28", timeout: 1000, client_info: %{}}
+      iex> McpHouse.Client.open_session_stream(client)
+      {:error, :unsupported_transport}
+  """
+  def open_session_stream(client, opts \\ [])
+
+  def open_session_stream(%__MODULE__{endpoint: %URI{}, protocol_version: rev} = client, opts)
+      when rev in @http_handshakes do
+    with true <- Keyword.keyword?(opts),
+         {:ok, opts} <- Keyword.validate(opts, [:on_ready, :on_notification]),
+         true <- is_nil(opts[:on_ready]) or is_function(opts[:on_ready], 0),
+         true <- is_nil(opts[:on_notification]) or is_function(opts[:on_notification], 1) do
+      client = with_deadline(client, Limits.setup_timeout(client.limits, client.timeout))
+      run = fn -> session_get(client, opts[:on_notification], opts[:on_ready]) end
+      start_listener(client, fn _continue? -> {:ok, run, nil} end)
+    else
+      _ -> {:error, :invalid_stream_options}
+    end
+  end
+
+  def open_session_stream(%__MODULE__{}, _opts), do: {:error, :unsupported_transport}
 
   @doc """
   Starts a Streamable HTTP subscription and delivers matching notification
@@ -502,12 +567,14 @@ defmodule McpHouse.Client do
          ready
        )
        when rev in @handshakes do
-    key = {client.endpoint, client.session_id || client.connection_ref}
     uris = filter["resourceSubscriptions"] || []
 
-    acquire = fn -> lease_legacy_subscription(key) end
+    start_listener(client, &setup_legacy_subscription(client, filter, on_event, ready, uris, &1))
+  end
 
-    setup = &setup_legacy_subscription(client, filter, on_event, ready, uris, &1)
+  defp start_listener(client, setup) do
+    key = {client.endpoint, client.session_id || client.connection_ref}
+    acquire = fn -> lease_legacy_subscription(key) end
     {:ok, Operation.start_setup(acquire, setup)}
   end
 
@@ -536,14 +603,16 @@ defmodule McpHouse.Client do
   end
 
   defp legacy_notification_stream(client, filter, on_event, ready) do
+    session_get(client, &Subscription.legacy_event(&1, filter, on_event), fn ->
+      if ready, do: ready.(filter)
+    end)
+  end
+
+  defp session_get(client, notify, ready) do
     receiver = %{
       client
-      | on_notification: &Subscription.legacy_event(&1, filter, on_event),
-        stream_options: [
-          resume: true,
-          long_lived: :sse,
-          on_open: fn -> if ready, do: ready.(filter) end
-        ]
+      | on_notification: notify,
+        stream_options: [resume: true, long_lived: :sse, on_open: ready]
     }
 
     headers = [{"accept", "text/event-stream"} | session_headers(client)]
@@ -793,12 +862,48 @@ defmodule McpHouse.Client do
   def close(%__MODULE__{legacy_stream: stream}) when is_pid(stream), do: LegacySSE.close(stream)
   def close(%__MODULE__{session_id: nil}), do: :ok
 
-  def close(%__MODULE__{} = client) do
-    client = cleanup_client(client)
-    http_exchange(client, "DELETE", session_headers(client), nil, :delete)
+  def close(%__MODULE__{} = client), do: close(client, [])
+
+  @doc """
+  Retires a Streamable HTTP session within the configured cleanup budget.
+  Pass a positive `:timeout` in milliseconds to shorten that budget. An opaque
+  `:context` is delivered to the configured cleanup provider as `:cleanup_context`.
+  Supplying context without a cleanup provider returns `{:error, :cleanup_grant_required}`
+  for a server-assigned session. The provider can claim a one-use grant immediately
+  before DELETE. Cancel and await active session listeners before closing.
+
+      iex> client = %McpHouse.Client{endpoint: URI.parse("https://example.com/mcp"),
+      ...>   timeout: 1000, client_info: %{}}
+      iex> McpHouse.Client.close(client, timeout: 50)
+      :ok
+  """
+  def close(%__MODULE__{endpoint: %URI{}, legacy_stream: nil} = client, opts) do
+    with true <- Keyword.keyword?(opts),
+         {:ok, opts} <- Keyword.validate(opts, [:timeout, :context]),
+         true <-
+           not Keyword.has_key?(opts, :timeout) or
+             (is_integer(opts[:timeout]) and opts[:timeout] > 0) do
+      retire_session(client, opts)
+    else
+      _ -> {:error, :invalid_cleanup_options}
+    end
   end
 
-  defp cleanup_client(%{limits: nil} = client), do: client
+  def close(%__MODULE__{}, _opts), do: {:error, :unsupported_transport}
+
+  defp retire_session(%{session_id: nil}, _opts), do: :ok
+
+  defp retire_session(client, opts) do
+    client = cleanup_client(client)
+    client = %{client | deadline: Deadline.cap(client.deadline, opts[:timeout])}
+
+    context =
+      if Keyword.has_key?(opts, :context), do: %{cleanup_context: opts[:context]}, else: %{}
+
+    http_exchange(client, "DELETE", session_headers(client), nil, :delete, nil, :cleanup, context)
+  end
+
+  defp cleanup_client(%{limits: nil} = client), do: ensure_deadline(client)
 
   defp cleanup_client(client),
     do: with_deadline(client, Limits.cleanup_timeout(client.limits, client.timeout))
@@ -1152,7 +1257,16 @@ defmodule McpHouse.Client do
     end
   end
 
-  defp http_exchange(client, method, headers, body, response, rpc_method \\ nil, purpose \\ nil) do
+  defp http_exchange(
+         client,
+         method,
+         headers,
+         body,
+         response,
+         rpc_method \\ nil,
+         purpose \\ nil,
+         context \\ %{}
+       ) do
     client = ensure_deadline(client)
     purpose = purpose || purpose(method, rpc_method)
 
@@ -1165,7 +1279,12 @@ defmodule McpHouse.Client do
       bounded_callbacks: client.credentials.bounded,
       network_policy: client.network_policy,
       admit: client.admit,
-      request_context: %{rpc_method: rpc_method, session_id: client.session_id, purpose: purpose},
+      request_context:
+        Map.merge(context, %{
+          rpc_method: rpc_method,
+          session_id: client.session_id,
+          purpose: purpose
+        }),
       submission: if(rpc_method == "tools/call", do: client.submission),
       wire_attempt: if(rpc_method == "tools/call", do: client.wire_attempt),
       on_notification: client.on_notification,

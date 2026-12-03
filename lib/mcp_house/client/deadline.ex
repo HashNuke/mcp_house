@@ -4,6 +4,9 @@ defmodule McpHouse.Client.Deadline do
   def from_timeout(timeout), do: System.monotonic_time(:millisecond) + timeout
   def remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
+  def cap(deadline, nil), do: deadline
+  def cap(deadline, timeout), do: min(deadline, from_timeout(timeout))
+
   def sleep(deadline, delay) do
     if delay < remaining(deadline) do
       Process.sleep(delay)
