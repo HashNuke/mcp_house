@@ -176,11 +176,34 @@ Legacy clients carry the method and tool arguments in the JSON body. If your
 upstream access policy relies on modern routing headers, keep the mount on
 `2026-07-28`.
 
-To bind handshake sessions to authenticated users, configure a session store.
+To protect a dedicated MCP pipeline, insert the authorization Plug before the
+MCP server. Route both `/mcp` and `/.well-known/oauth-protected-resource/mcp`
+to this pipeline. For cross-origin browser clients, handle CORS and preflights
+before authorization and expose the `WWW-Authenticate` response header. Use
+the public resource URL from host configuration.
+
+~~~elixir
+plug McpHouse.Server.Authorization,
+  resource: "https://mcp.example/mcp",
+  authorization_servers: ["https://auth.example"],
+  scopes_supported: ["tools:read"],
+  verify: &MyApp.MCPIdentity.verify/2
+~~~
+
+For example, a catalog client that calls the server without a token receives a
+401 with the metadata URL. A token issued for this server with inadequate
+permissions can receive a 403 naming the required scope. Your verifier checks
+the token issuer, audience, expiry and permissions and returns
+`{:ok, principal}`, `:invalid_token` or `{:insufficient_scope, ["tools:read"]}`.
+Use `conn.assigns.mcp_principal` in handlers and session identity callbacks.
+
+To bind handshake sessions (including legacy SSE streams) to authenticated
+users, configure a session store and return a stable, nonempty string from
+the principal callback.
 
 ~~~elixir
 defmodule MyApp.MCPIdentity do
-  def principal(conn), do: conn.assigns[:authenticated_client_id]
+  def principal(conn), do: conn.assigns[:mcp_principal]
 end
 
 # Merge these options into the existing MCP mount options.

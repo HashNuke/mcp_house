@@ -4,6 +4,8 @@
 
 ### Added
 
+- Protect an MCP mount with a host bearer-token verifier, publish path-specific OAuth resource metadata, and identify missing permissions with a Bearer challenge.
+
 - Serve paginated resources, URI templates, and prompts from Plug and Phoenix mounts. Host callbacks can authorize individual reads and renders, return text or binary content, and render prompts with required arguments. Execution telemetry identifies each catalog operation.
 
 ### Fixed

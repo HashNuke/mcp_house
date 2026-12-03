@@ -4,5 +4,6 @@ defmodule McpHouse.PublicDocsTest do
   doctest McpHouse.Client
   doctest McpHouse.Client.OAuth
   doctest McpHouse.Server
+  doctest McpHouse.Server.Authorization
   doctest McpHouse.Server.Definitions
 end
