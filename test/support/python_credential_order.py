@@ -29,12 +29,15 @@ class Probe:
     def __init__(self, target, allow):
         self.target, self.allow = target, allow
         self.events = []
+        self.unattributed = []
         self.checked = asyncio.Event()
         self.seen = asyncio.Event()
         self.initialized = asyncio.Event()
         self.port = None
 
     def mark(self, phase, label):
+        if label is None:
+            self.unattributed.append(phase)
         if label == self.target:
             self.events.append(phase)
             if phase == "auth":
@@ -105,8 +108,9 @@ class Denied(httpx2.HTTPError):
     pass
 
 
-class CredentialGate(httpx2.Auth):
-    async def async_auth_flow(self, request):
+class ObservedClient(httpx2.AsyncClient):
+    async def send(self, request, **kwargs):
+        # Attribute even a lookup or socket opened before the auth flow runs.
         label = (
             json.loads(request.content)["method"]
             if request.method == "POST"
@@ -114,12 +118,18 @@ class CredentialGate(httpx2.Auth):
         )
         context = current.set(label)
         try:
-            probe.mark("auth", label)
-            if label == probe.target and not probe.allow:
-                raise Denied("denied by local credential resolver")
-            yield request
+            return await super().send(request, **kwargs)
         finally:
             current.reset(context)
+
+
+class CredentialGate(httpx2.Auth):
+    async def async_auth_flow(self, request):
+        label = current.get()
+        probe.mark("auth", label)
+        if label == probe.target and not probe.allow:
+            raise Denied("denied by local credential resolver")
+        yield request
 
 
 async def case(target, allow):
@@ -139,7 +149,7 @@ async def case(target, allow):
     try:
         try:
             async with asyncio.timeout(5):
-                async with httpx2.AsyncClient(
+                async with ObservedClient(
                     auth=CredentialGate(),
                     trust_env=False,
                     limits=httpx2.Limits(max_keepalive_connections=0),
@@ -192,6 +202,7 @@ async def case(target, allow):
         except* Denied:
             if allow:
                 raise
+        assert not state.unattributed, state.unattributed
         events = state.events
         if allow:
             assert (
