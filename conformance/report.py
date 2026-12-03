@@ -35,7 +35,7 @@ report = {
     "transport": "Streamable HTTP",
     "protocol_version": "2026-07-28" if profile == "modern" else "2025-11-25",
     "selection": selection,
-    "fixture": "tools (test_simple_text)" if role == "server" else "public client with default capabilities",
+    "fixture": "tools (test_simple_text), resources, prompts" if role == "server" else "public client with default capabilities",
     "runner_exit": int(status),
     "counts": counts,
     "scenarios": scenarios,

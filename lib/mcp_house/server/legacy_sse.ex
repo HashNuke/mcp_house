@@ -117,7 +117,12 @@ defmodule McpHouse.Server.LegacySSE do
 
   defp reply({:initialize, _, id, @revision}, stream, phase, opts, _) do
     if :atomics.compare_exchange(phase, 1, 0, 1) == :ok do
-      result = %{protocolVersion: @revision, capabilities: %{tools: %{}}, serverInfo: opts.info}
+      result = %{
+        protocolVersion: @revision,
+        capabilities: opts.capabilities,
+        serverInfo: opts.info
+      }
+
       send(stream, {:legacy_reply, %{jsonrpc: "2.0", id: id, result: result}})
       :ok
     else

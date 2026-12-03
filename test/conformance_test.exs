@@ -9,6 +9,10 @@ defmodule McpHouse.ConformanceTest do
         {"modern", "client", "tools_call", "tool-add-numbers", 2},
         {"modern", "client", "http-custom-headers", "sep-2243-client-omit-null", 18},
         {"legacy", "server", "tools-call-simple-text", "tools-call-simple-text", 1},
+        {"modern", "server", "resources-read-binary", "resources-read-binary", 2},
+        {"legacy", "server", "resources-read-binary", "resources-read-binary", 1},
+        {"modern", "server", "prompts-get-with-args", "prompts-get-with-args", 2},
+        {"legacy", "server", "prompts-get-with-args", "prompts-get-with-args", 1},
         {"legacy", "client", "tools_call", "tool-add-numbers", 1}
       ] do
     test "#{pin} #{role} passes #{scenario}" do

@@ -1,13 +1,13 @@
 defmodule McpHouse.Server do
   @moduledoc """
-  A Plug serving MCP tools over HTTP. By default it accepts only
+  A Plug serving MCP tools, resources, and prompts over HTTP. By default it accepts only
   `2026-07-28`. Enable `2025-11-25`, `2025-06-18`, or `2025-03-26` for
   Streamable HTTP handshakes. Enable `2024-11-05` for HTTP+SSE. List
   the desired revisions in the mount's `:protocol_versions` option. Set `:sessions` to
   bind handshake sessions to authenticated principals through a
   `McpHouse.Server.SessionStore` implementation.
 
-  Forward the MCP path to this module with the tool options described in
+  Forward the MCP path to this module with the mount options described in
   `init/1`. The host supplies the HTTP listener and authenticates requests
   before forwarding them. Handlers receive the connection and can use its
   authentication assigns for authorization.
@@ -47,6 +47,7 @@ defmodule McpHouse.Server do
   @behaviour Plug
   require Logger
   import Plug.Conn
+  alias McpHouse.Server.Catalog
   alias McpHouse.Server.Execution
   alias McpHouse.Server.Handshake
   alias McpHouse.Server.Headers
@@ -57,7 +58,7 @@ defmodule McpHouse.Server do
   @info "io.modelcontextprotocol/serverInfo"
 
   @doc """
-  Compiles the tool registry and input schemas from the router options.
+  Compiles the mount’s tools, resources, URI templates, and prompts.
 
   `:protocol_versions` is an ordered list of revision strings. For stateful
   handshakes, `:sessions` accepts a `:store` tuple `{module, ref}`, binary
@@ -66,7 +67,7 @@ defmodule McpHouse.Server do
   nonempty binary principal. `:handler_timeout` defaults to `:infinity`;
   a positive millisecond value bounds dispatch, with a per-tool override.
 
-  Supply `:name`, `:version`, and an ordered `:tools` list. Each tool is a
+  Supply `:name` and `:version`. Mount an ordered `:tools` list to serve tools. Each tool is a
   map with `:name`, `:description`, a string-keyed JSON `:input_schema`
   with type `"object"`, and a `:handler` function of two arguments. Tool
   names must be unique. Pass the returned configuration to `call/2`.
@@ -78,6 +79,26 @@ defmodule McpHouse.Server do
   `:annotations` map is included in the tool listing. A schema property
   annotated with `"x-mcp-header"` requires the matching MCP parameter header
   when the caller provides that argument.
+
+  Set `:resources` to maps with `:uri`, `:name`, and `:handler`, and
+  `:resource_templates` to maps with `:uri_template`, `:name`, and `:handler`.
+  Both accept optional `:mime_type`. Simple template variables such as
+  `memo://items/{id}` match one nonempty URI component. Exact URIs take
+  precedence, then templates in declaration order. The handler receives the
+  concrete URI and connection and returns `{:ok, {:text, utf8}}`,
+  `{:ok, {:blob, bytes}}`, or `{:error, :not_found}`.
+
+  Prompt definitions in `:prompts` have a `:name`, an optional `:description`,
+  optional `:arguments` (maps with `:name`, optional `:description` and
+  `:required`), and a `:handler`. The handler receives string-keyed arguments
+  and the connection and returns `{:ok, messages}`. Each message has a
+  `role` of `"user"` or `"assistant"` and an MCP content block.
+
+  Supply `:resource_visible?` or `:prompt_visible?` to filter listings and
+  direct access. Each callback receives the identifier and connection. A
+  template read checks both the template identifier and the concrete URI.
+  `:page_size` limits resource, template, and prompt lists (default 100).
+  `McpHouse.Server.Definitions` provides optional macros for these maps.
 
   Set `:tool_visible?` to a function of tool name and connection that returns
   `true` for tools the caller may list or invoke. Set `:allowed_origins` to
@@ -93,11 +114,13 @@ defmodule McpHouse.Server do
   """
   @impl true
   def init(opts) do
-    tools = Keyword.fetch!(opts, :tools)
+    tools = Keyword.get(opts, :tools, [])
     registry = Map.new(tools, &prepare_tool/1)
     if map_size(registry) != length(tools), do: raise(ArgumentError, "duplicate MCP tool name")
 
     %{
+      catalog: Catalog.new(opts),
+      capabilities: Catalog.capabilities(opts),
       info: %{name: Keyword.fetch!(opts, :name), version: Keyword.fetch!(opts, :version)},
       protocol: Handshake.configure(opts),
       log: log_level!(Keyword.get(opts, :log, false)),
@@ -233,7 +256,7 @@ defmodule McpHouse.Server do
         json(conn, 200, %{
           jsonrpc: "2.0",
           id: id,
-          result: %{protocolVersion: rev, serverInfo: opts.info, capabilities: %{tools: %{}}}
+          result: %{protocolVersion: rev, serverInfo: opts.info, capabilities: opts.capabilities}
         })
 
       {:handshake, conn, :accepted, _rev} ->
@@ -315,6 +338,10 @@ defmodule McpHouse.Server do
       {:ok, result} ->
         {200, %{jsonrpc: "2.0", id: id, result: wire_result(result, profile, opts)}}
 
+      {:error, status, code, msg, data} ->
+        {rpc_status(profile, status),
+         %{jsonrpc: "2.0", id: id, error: %{code: code, message: msg, data: data}}}
+
       {:error, status, code, msg} ->
         {rpc_status(profile, status),
          %{jsonrpc: "2.0", id: id, error: %{code: code, message: msg}}}
@@ -354,15 +381,26 @@ defmodule McpHouse.Server do
 
   defp dispatch("ping", _, _, _, rev) when is_binary(rev), do: {:ok, %{}}
 
-  defp dispatch("server/discover", _, _, _, :modern),
+  defp dispatch("server/discover", _, _, opts, :modern),
     do:
       {:ok,
        %{
          supportedVersions: [@revision],
-         capabilities: %{tools: %{}},
+         capabilities: opts.capabilities,
          ttlMs: 0,
          cacheScope: "private"
        }}
+
+  defp dispatch("tools/" <> _, _, _, %{capabilities: caps}, _) when not is_map_key(caps, :tools),
+    do: {:error, 404, -32_601, "Method not found"}
+
+  defp dispatch(method, params, conn, %{capabilities: %{resources: _}} = opts, profile)
+       when method in ["resources/list", "resources/templates/list", "resources/read"],
+       do: Catalog.dispatch(method, params, conn, opts.catalog, profile)
+
+  defp dispatch(method, params, conn, %{capabilities: %{prompts: _}} = opts, profile)
+       when method in ["prompts/list", "prompts/get"],
+       do: Catalog.dispatch(method, params, conn, opts.catalog, profile)
 
   defp dispatch("tools/list", _, conn, opts, profile) do
     tools = Enum.filter(opts.listing, &visible?(opts.visible?, &1.name, conn))

@@ -6,7 +6,7 @@
 
 Turn functions in your Elixir app into tools that AI clients can call through the Model Context Protocol (MCP). McpHouse also gives your app a client for other MCP servers.
 
-- **Serve tools from your existing router.** Mount one Plug in Phoenix or Plug.Router. Each handler receives validated arguments and the authenticated connection. [Serve a tool](#serve-an-mcp-tool)
+- **Serve tools, resources, and prompts from your existing router.** Mount one Plug in Phoenix or Plug.Router. Each handler receives validated arguments and the authenticated connection. [Serve a tool](#serve-an-mcp-tool)
 - **Use remote and local tools.** Connect to a server over HTTP or launch a local process over stdio. The same client can read resources, fetch prompts, and request completions. [Call a tool](#call-an-mcp-tool)
 - **Keep session storage in your application.** Start stateless, use the built-in memory store, or supply your own adapter to share sessions across nodes. [Configure sessions](#handshake-era-clients-and-session-storage)
 - **Bound tool execution.** Set a deadline per mount or tool and track outcomes with telemetry. Request logging is opt-in. [Configure deadlines and telemetry](#handler-deadlines-and-telemetry)
@@ -112,6 +112,45 @@ The client defaults to automatic negotiation. To start directly with the
 `Client.close(client)` to release a server-assigned session. If a session
 expires, the client returns `{:error, :session_expired}`. Call `connect/2`
 again to open a new session.
+
+## Serve a resource and a prompt
+
+Pass the catalog alongside the other options on the same Phoenix or Plug mount.
+The resource handler receives the concrete URI and authenticated connection.
+The prompt handler receives string-keyed arguments and the connection.
+
+```elixir
+defmodule MyApp.Library do
+  import McpHouse.Server.Definitions
+
+  def options do
+    [
+      name: "Library",
+      version: "1",
+      resources: [resource("memo://welcome", name: "welcome", handler: &__MODULE__.read/2)],
+      prompts: [
+        prompt("greet",
+          arguments: [%{name: "name", required: true}],
+          handler: &__MODULE__.greet/2
+        )
+      ]
+    ]
+  end
+
+  def read("memo://welcome", _conn), do: {:ok, {:text, "Welcome to the library."}}
+
+  def greet(%{"name" => name}, _conn) do
+    {:ok, [%{role: "user", content: %{type: "text", text: "Please greet #{name}."}}]}
+  end
+end
+```
+
+Return `{:ok, {:blob, bytes}}` for binary content. For URI templates, supply
+`:resource_templates` with identifiers such as `memo://items/{id}`. The host
+resolves the URI. Set `:resource_visible?` and `:prompt_visible?` to authorize
+both discovery and direct access using the connection. Set `:page_size` to
+limit each listing and pass the server's `nextCursor` to get the next page.
+Plain definition maps and the macros share the same mount API.
 
 ## Server configuration
 

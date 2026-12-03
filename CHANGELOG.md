@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Serve paginated resources, URI templates, and prompts from Plug and Phoenix mounts. Host callbacks can authorize individual reads and renders, return text or binary content, and render prompts with required arguments.
+
 ### Fixed
 
 - HTTP-only applications can compile McpHouse without warnings about the optional stdio dependency `erlexec`.

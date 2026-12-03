@@ -164,8 +164,12 @@ defmodule McpHouse.Server.Transport do
 
   defp valid_identity?(_), do: false
 
-  defp name_matches?(conn, "tools/call", %{"name" => name}) when is_binary(name),
-    do: Enum.map(get_req_header(conn, "mcp-name"), &Headers.decode/1) == [name]
+  defp name_matches?(conn, "resources/read", %{"uri" => uri}) when is_binary(uri),
+    do: Enum.map(get_req_header(conn, "mcp-name"), &Headers.decode/1) == [uri]
+
+  defp name_matches?(conn, method, %{"name" => name})
+       when method in ["prompts/get", "tools/call"] and is_binary(name),
+       do: Enum.map(get_req_header(conn, "mcp-name"), &Headers.decode/1) == [name]
 
   defp name_matches?(_, _, _), do: true
 end

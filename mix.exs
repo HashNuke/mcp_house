@@ -34,6 +34,7 @@ defmodule McpHouse.MixProject do
       {:mint, "~> 1.7"},
       {:erlexec, "~> 2.4", optional: true, runtime: false},
       {:bandit, "~> 1.0", only: :test},
+      {:phoenix, "~> 1.8.0", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
     ]
