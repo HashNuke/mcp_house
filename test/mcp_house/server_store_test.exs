@@ -27,6 +27,14 @@ defmodule McpHouse.Server.MemoryStoreTest do
     assert Task.await(task) == :ok
   end
 
+  test "sweeps expired records even without another access", %{store: {_, ref}, advance: advance} do
+    {:ok, _} = Memory.open(ref, "A", "a", "v", 5, 15)
+    {:ok, _} = Memory.open(ref, "A", "b", "v", 15, 15)
+    advance.(5)
+    send(ref, :sweep)
+    assert :ets.info(:sys.get_state(ref).table, :size) == 1
+  end
+
   test "a stopped store reports an outage", %{store: {_, ref}} do
     GenServer.stop(ref)
     assert {:error, :unavailable} = Memory.open(ref, "A", "alice", "v1", 10, 25)
@@ -37,6 +45,7 @@ defmodule McpHouse.Server.SharedStoreTest do
   use ExUnit.Case, async: true
   use McpHouse.Server.SessionStore.Contract
   alias McpHouse.Test.SQLiteStore
+  @moduletag :python
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do

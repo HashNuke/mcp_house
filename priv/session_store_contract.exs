@@ -5,6 +5,18 @@ defmodule McpHouse.Server.SessionStore.Contract do
   """
   defmacro __using__(_) do
     quote do
+      test "opens distinct live sessions and preserves exact principal bytes", %{
+        store: {mod, ref}
+      } do
+        owner = <<0, 255, 1>>
+        {:ok, first} = mod.open(ref, "a", owner, "v", 20, 40)
+        {:ok, second} = mod.open(ref, "a", owner, "v", 20, 40)
+        refute first == second
+        assert {:error, :not_found} = mod.admit(ref, "a", first, <<0, 255, 2>>, "v", :request)
+        assert :ok = mod.close(ref, "a", first, owner, "v")
+        assert :ok = mod.admit(ref, "a", second, owner, "v", :request)
+      end
+
       test "sessions bind namespace, owner and revision", %{store: {mod, ref}} do
         assert {:ok, id} = mod.open(ref, "mount", "alice", "v1", 100, 500)
         assert is_binary(id) and byte_size(id) >= 22
