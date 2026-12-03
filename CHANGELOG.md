@@ -4,7 +4,7 @@
 
 ### Added
 
-- Serve paginated resources, URI templates, and prompts from Plug and Phoenix mounts. Host callbacks can authorize individual reads and renders, return text or binary content, and render prompts with required arguments.
+- Serve paginated resources, URI templates, and prompts from Plug and Phoenix mounts. Host callbacks can authorize individual reads and renders, return text or binary content, and render prompts with required arguments. Execution telemetry identifies each catalog operation.
 
 ### Fixed
 

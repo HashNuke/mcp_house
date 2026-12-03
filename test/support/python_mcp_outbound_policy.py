@@ -41,6 +41,8 @@ async def main():
         retry_interval=0,
     )
 
+    responses = []
+
     async def record(scope, receive, send):
         if scope["type"] != "http" or scope["path"] != "/mcp":
             await app(scope, receive, send)
@@ -56,7 +58,18 @@ async def main():
                 initial_messages.append(message)
                 if not message.get("more_body", False):
                     break
-            rpc = json.loads(b"".join(message.get("body", b"") for message in initial_messages))
+            body = json.loads(b"".join(message.get("body", b"") for message in initial_messages))
+            if isinstance(body, dict):
+                rpc = body
+        params = rpc.get("params")
+        params = params if isinstance(params, dict) else {}
+        index = len(responses)
+        responses.append(None)
+
+        async def record_response(message):
+            if message["type"] == "http.response.start":
+                responses[index] = message["status"]
+            await send(message)
 
         print(
             json.dumps(
@@ -65,8 +78,8 @@ async def main():
                         "http_method": scope["method"],
                         "rpc_method": rpc.get("method"),
                         "id": rpc.get("id"),
-                        "cancelled_id": rpc.get("params", {}).get("requestId"),
-                        "tool": rpc.get("params", {}).get("name"),
+                        "cancelled_id": params.get("requestId"),
+                        "tool": params.get("name"),
                         "profile": headers.get(b"x-test-profile", b"").decode(),
                         "version": headers.get(b"mcp-protocol-version", b"").decode(),
                         "session": headers.get(b"mcp-session-id", b"").decode(),
@@ -83,17 +96,17 @@ async def main():
             return await receive()
 
         if sys.argv[1:] == ["hold-resume"] and scope["method"] == "GET":
-            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
-            await send({"type": "http.response.body", "body": b": open\n\n", "more_body": True})
+            await record_response({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+            await record_response({"type": "http.response.body", "body": b": open\n\n", "more_body": True})
             while (await receive())["type"] != "http.disconnect":
                 pass
             print(json.dumps({"wire": {"disconnected_resume": headers[b"mcp-session-id"].decode()}}), flush=True)
             return
         if tools_only and scope["method"] == "GET":
-            await send({"type": "http.response.start", "status": 405, "headers": [(b"allow", b"POST, DELETE")]})
-            await send({"type": "http.response.body", "body": b""})
+            await record_response({"type": "http.response.start", "status": 405, "headers": [(b"allow", b"POST, DELETE")]})
+            await record_response({"type": "http.response.body", "body": b""})
             return
-        await app(scope, receive_with_initial_message, send)
+        await app(scope, receive_with_initial_message, record_response)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -112,6 +125,7 @@ async def main():
         finally:
             server.should_exit = True
             await task
+        print(json.dumps({"responses": responses}), flush=True)
 
 
 if __name__ == "__main__":

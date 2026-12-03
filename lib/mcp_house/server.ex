@@ -84,7 +84,7 @@ defmodule McpHouse.Server do
   `:resource_templates` to maps with `:uri_template`, `:name`, and `:handler`.
   Both accept optional `:mime_type`. Simple template variables such as
   `memo://items/{id}` match one nonempty URI component. Exact URIs take
-  precedence, then templates in declaration order. The handler receives the
+  precedence, then visible templates in declaration order. The handler receives the
   concrete URI and connection and returns `{:ok, {:text, utf8}}`,
   `{:ok, {:blob, bytes}}`, or `{:error, :not_found}`.
 
@@ -377,6 +377,11 @@ defmodule McpHouse.Server do
   defp operation("tools/list"), do: :list
   defp operation("ping"), do: :ping
   defp operation("server/discover"), do: :discover
+  defp operation("resources/list"), do: :list_resources
+  defp operation("resources/templates/list"), do: :list_resource_templates
+  defp operation("resources/read"), do: :read_resource
+  defp operation("prompts/list"), do: :list_prompts
+  defp operation("prompts/get"), do: :get_prompt
   defp operation(_), do: :unknown
 
   defp dispatch("ping", _, _, _, rev) when is_binary(rev), do: {:ok, %{}}

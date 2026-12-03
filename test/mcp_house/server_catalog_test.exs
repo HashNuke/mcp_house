@@ -3,6 +3,7 @@ defmodule McpHouse.ServerCatalogTest do
 
   import Plug.Conn
   alias McpHouse.Server
+  alias McpHouse.Server.Catalog
 
   defp resource(name, handler) do
     %{name: name, uri: "memo://#{name}", mime_type: "text/plain", handler: handler}
@@ -126,6 +127,75 @@ defmodule McpHouse.ServerCatalogTest do
 
     assert %{"error" => %{"code" => -32_602}} =
              request(opts, "prompts/get", %{"name" => "greet"}, "admin")
+  end
+
+  test "hidden templates do not mask later visible templates" do
+    definitions =
+      for name <- ["secret", "visible"] do
+        %{
+          name: name,
+          uri_template: "memo://items/{#{name}}",
+          handler: fn _, _ -> {:ok, {:text, name}} end
+        }
+      end
+
+    opts =
+      mount(
+        resource_templates: definitions,
+        resource_visible?: fn id, _ -> id != "memo://items/{secret}" end
+      )
+
+    assert %{"result" => %{"contents" => [%{"text" => "visible"}]}} =
+             request(opts, "resources/read", %{"uri" => "memo://items/a"})
+  end
+
+  test "catalog requests emit bounded telemetry operations" do
+    id = make_ref()
+    :ok = :telemetry.attach(id, [:mcp_house, :server, :execution], &__MODULE__.observe/4, self())
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    for {method, operation} <- [
+          {"resources/list", :list_resources},
+          {"resources/templates/list", :list_resource_templates},
+          {"resources/read", :read_resource},
+          {"prompts/list", :list_prompts},
+          {"prompts/get", :get_prompt}
+        ] do
+      request(mount(), method, %{})
+      assert_received {:observed, ^operation}
+    end
+  end
+
+  def observe(_, _, %{operation: operation}, owner), do: send(owner, {:observed, operation})
+
+  test "legacy catalogs expose fields defined for the negotiated revision" do
+    item = resource("one", fn _, _ -> :unused end)
+
+    opts =
+      mount(
+        resources: [Map.merge(item, %{title: "One", icons: [%{src: "https://example.org/i"}]})]
+      )
+
+    for {rev, title?, icons?} <- [
+          {"2024-11-05", false, false},
+          {"2025-03-26", false, false},
+          {"2025-06-18", true, false},
+          {"2025-11-25", true, true}
+        ] do
+      assert {:ok, %{resources: [resource]}} =
+               Catalog.dispatch(
+                 "resources/list",
+                 %{},
+                 Plug.Test.conn(:post, "/") |> assign(:user, "admin"),
+                 opts.catalog,
+                 rev
+               )
+
+      assert Map.has_key?(resource, :title) == title?
+      assert Map.has_key?(resource, :icons) == icons?
+    end
+
+    assert_raise ArgumentError, fn -> mount(resources: [Map.delete(item, :uri)]) end
   end
 
   test "a hidden exact resource cannot fall through to a visible template" do

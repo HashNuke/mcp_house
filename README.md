@@ -247,7 +247,7 @@ also checks an independent SQLite adapter across two BEAM nodes using Python 3.
 ### Handler deadlines and telemetry
 
 Set `handler_timeout: 5_000` on a mount to bound listing, visibility and
-tool execution. A tool map can set its own `:handler_timeout`, including a
+tool execution, resource reads and prompt rendering. A tool map can set its own `:handler_timeout`, including a
 longer duration. The default `:infinity` runs inline. With a finite limit,
 a request-owned worker runs the callbacks, so handlers should use connection
 assigns for caller context. `McpHouse.Server.remaining_time(conn)` returns
@@ -260,7 +260,9 @@ transactions, and any effects already committed to external services.
 
 Attach telemetry handlers to `[:mcp_house, :server, :session]` for an operation
 count and `[:mcp_house, :server, :execution]` for a duration in native time
-units. Both events carry only `:operation` and `:outcome` metadata.
+units. Both events carry only `:operation` and `:outcome` metadata. Catalog
+operations are `:list_resources`, `:list_resource_templates`, `:read_resource`,
+`:list_prompts`, and `:get_prompt`.
 
 The server emits no request logs by default. To diagnose a particular mount,
 set its Plug option `log: :debug` and enable debug output in the host's

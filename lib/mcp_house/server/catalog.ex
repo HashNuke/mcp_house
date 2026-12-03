@@ -94,7 +94,7 @@ defmodule McpHouse.Server.Catalog do
 
   defp prepare(%{name: name, handler: handler} = definition, id)
        when is_binary(name) and name != "" and is_function(handler, 2) do
-    identifier = Map.fetch!(definition, id)
+    identifier = Map.get(definition, id)
 
     unless is_binary(identifier) and identifier != "",
       do: raise(ArgumentError, "invalid identifier")
@@ -199,7 +199,7 @@ defmodule McpHouse.Server.Catalog do
 
     with {:ok, offset} <- offset(params, length(entries)) do
       {page, rest} = entries |> Enum.drop(offset) |> Enum.split(catalog.page_size)
-      result = %{key => Enum.map(page, & &1.descriptor)}
+      result = %{key => Enum.map(page, &wire_descriptor(&1.descriptor, profile))}
 
       result =
         if rest == [],
@@ -220,17 +220,34 @@ defmodule McpHouse.Server.Catalog do
 
   def dispatch(_, _, _, _, _), do: invalid()
 
-  defp read(uri, conn, catalog, profile) do
-    entry =
-      Enum.find(catalog.resources, &(&1.id == uri)) ||
-        Enum.find(catalog.resource_templates, &Regex.match?(&1.pattern, uri))
+  defp wire_descriptor(descriptor, rev) when rev in ["2024-11-05", "2025-03-26"] do
+    descriptor
+    |> Map.drop([:title, :icons])
+    |> strip_field(:arguments, fn arguments -> Enum.map(arguments, &Map.delete(&1, "title")) end)
+    |> strip_field(:annotations, &Map.drop(&1, [:lastModified, "lastModified"]))
+  end
 
-    if entry && visible?(catalog.resource_visible?, entry.id, conn) &&
-         (entry.id == uri or visible?(catalog.resource_visible?, uri, conn)) do
+  defp wire_descriptor(descriptor, "2025-06-18"), do: Map.delete(descriptor, :icons)
+  defp wire_descriptor(descriptor, _), do: descriptor
+
+  defp strip_field(map, key, fun) do
+    if Map.has_key?(map, key), do: Map.update!(map, key, fun), else: map
+  end
+
+  defp read(uri, conn, catalog, profile) do
+    with true <- visible?(catalog.resource_visible?, uri, conn),
+         entry when not is_nil(entry) <- find_resource(catalog, uri, conn) do
       resource_result(entry.handler.(uri, conn), entry, uri, profile)
     else
-      missing(uri, profile)
+      _ -> missing(uri, profile)
     end
+  end
+
+  defp find_resource(catalog, uri, conn) do
+    Enum.find(catalog.resources, &(&1.id == uri)) ||
+      Enum.find(catalog.resource_templates, fn entry ->
+        Regex.match?(entry.pattern, uri) and visible?(catalog.resource_visible?, entry.id, conn)
+      end)
   end
 
   defp resource_result({:ok, {:text, text}}, entry, uri, profile) when is_binary(text) do

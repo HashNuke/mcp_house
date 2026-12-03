@@ -23,9 +23,15 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
                  {:ok, [{"x-test-profile", "cleanup"}]}
                end,
                admit: fn
-                 %{rpc_method: "tools/call", purpose: :operation} -> :ok
-                 %{purpose: :resume, http_method: "GET"} -> :ok
-                 %{http_method: "POST"} -> :ok
+                 %{rpc_method: "tools/call", purpose: :operation} ->
+                   :ok
+
+                 %{purpose: :resume, http_method: "GET"} ->
+                   send(owner, :resume_admitted)
+                   :ok
+
+                 %{http_method: "POST"} ->
+                   :ok
                end
              )
 
@@ -75,6 +81,8 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
              request["session"] == session and request["version"] == @revision
            end)
 
+    assert_received :resume_admitted
+    assert Enum.all?([listing, poll, slow], &(&1["profile"] == "operation"))
     assert poll["tool"] == "poll_echo"
     assert resume["profile"] == "resume" and resume["cursor"] != ""
     assert slow["tool"] == "slow"
@@ -83,7 +91,41 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
     assert retired["profile"] == "cleanup"
     refute_receive {^port, {:data, {:eol, _additional_wire}}}, 100
     assert Port.command(port, "\n")
-    assert_receive {^port, {:exit_status, 0}}, 5_000
+    assert {[], responses} = collect_until_exit(port, [])
+    assert length(responses) == length(records)
+    assert Enum.all?(responses, &(&1 in 200..299))
+  end
+
+  test "a revoked admission prevents a tool POST to the legacy SDK" do
+    {port, url} = start_peer(["tools-only"])
+    owner = self()
+
+    admit = fn
+      %{rpc_method: "tools/call", session_id: id} ->
+        send(owner, {:denied, id})
+        {:error, :revoked}
+
+      _ ->
+        :ok
+    end
+
+    {:ok, client} =
+      Client.connect(url,
+        protocol_version: @revision,
+        admit: admit,
+        cleanup_headers: fn _ -> {:ok, []} end
+      )
+
+    assert {:error, {:not_submitted, {:admission_denied, :revoked}}} =
+             Client.call_tool(client, "echo", %{"text" => "withheld"}, submission_errors: true)
+
+    assert_received {:denied, id}
+    assert id == client.session_id
+    assert :ok = Client.close(client)
+    assert Port.command(port, "\n")
+    {records, statuses} = collect_until_exit(port, [])
+    refute Enum.any?(records, &(&1["rpc_method"] == "tools/call"))
+    assert length(records) == length(statuses) and Enum.all?(statuses, &(&1 in 200..299))
   end
 
   test "a short legacy connection check lists tools once and closes its session" do
@@ -93,7 +135,8 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
     assert Enum.any?(tools, &(&1["name"] == "echo"))
     assert :ok = Client.close(client)
     assert Port.command(port, "\n")
-    wire = collect_until_exit(port, [])
+    {wire, responses} = collect_until_exit(port, [])
+    assert Enum.all?(responses, &(&1 in 200..299))
 
     assert Enum.map(wire, &{&1["http_method"], &1["rpc_method"]}) ==
              [
@@ -137,9 +180,19 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
     assert poll["session"] == resume["session"]
     assert [a, b] = Enum.filter(records, &(&1["http_method"] == "DELETE"))
     assert a["session"] == poll["session"] and a["session"] != b["session"]
+
+    assert Enum.map(Enum.filter(records, &(&1["tool"] == "echo")), & &1["session"]) == [
+             first.session_id,
+             second.session_id
+           ]
+
     refute_receive {^port, {:data, {:eol, _additional_wire}}}, 100
     assert Port.command(port, "\n")
-    assert_receive {^port, {:exit_status, 0}}, 5_000
+    assert {[], responses} = collect_until_exit(port, [])
+    assert length(responses) == length(records)
+
+    assert Enum.zip(records, responses)
+           |> Enum.filter(fn {_request, status} -> status not in 200..299 end) == [{resume, 405}]
   end
 
   test "retirement kills pending resume credential lookup while a replacement session stays usable" do
@@ -179,7 +232,8 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
 
     assert :ok = Client.close(replacement)
     assert Port.command(port, "\n")
-    records = collect_until_exit(port, [])
+    {records, responses} = collect_until_exit(port, [])
+    assert Enum.all?(responses, &(&1 in 200..299))
     refute Enum.any?(records, &(&1["http_method"] == "GET"))
     assert [poll, echo] = Enum.filter(records, &(&1["rpc_method"] == "tools/call"))
     assert [poll["tool"], echo["tool"]] == ["poll_echo", "echo"]
@@ -204,27 +258,42 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
     assert :ok = Client.cancel(op)
     assert {:error, {:outcome_unknown, :cancelled}} = Client.await(op)
     assert :ok = Client.close(first)
+    before_replacement = through_disconnect(port, first.session_id, [])
 
     assert {:ok, %{"content" => [%{"text" => "alive"}]}} =
              Client.call_tool(second, "echo", %{"text" => "alive"})
 
     assert :ok = Client.close(second)
     assert Port.command(port, "\n")
-    remaining = collect_until_exit(port, [])
-    assert Enum.any?(remaining, &(&1["disconnected_resume"] == first.session_id))
+    {tail, responses} = collect_until_exit(port, [])
+    remaining = before_replacement ++ tail
+    assert Enum.all?(responses, &(&1 in 200..299))
     assert [call] = Enum.filter(remaining, &(&1["rpc_method"] == "tools/call"))
     assert call["session"] == second.session_id
     refute Enum.any?(remaining, &(&1["http_method"] == "GET"))
   end
 
+  defp through_disconnect(port, session, acc) do
+    case peer_message(port) do
+      %{"wire" => %{"disconnected_resume" => ^session}} -> Enum.reverse(acc)
+      %{"wire" => wire} -> through_disconnect(port, session, [wire | acc])
+    end
+  end
+
   defp collect_until_exit(port, acc) do
     receive do
       {^port, {:data, {:eol, line}}} ->
-        %{"wire" => record} = Jason.decode!(line)
-        collect_until_exit(port, [record | acc])
+        case Jason.decode!(line) do
+          %{"wire" => record} ->
+            collect_until_exit(port, [record | acc])
 
-      {^port, {:exit_status, 0}} ->
-        Enum.reverse(acc)
+          %{"responses" => responses} ->
+            assert_receive {^port, {:exit_status, 0}}, 5_000
+            {Enum.reverse(acc), responses}
+        end
+
+      {^port, {:exit_status, status}} ->
+        flunk("Peer exited without reporting HTTP response statuses (#{status})")
     after
       5_000 -> flunk("Python peer failed to close")
     end
