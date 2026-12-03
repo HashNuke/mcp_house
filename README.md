@@ -391,6 +391,13 @@ A host can pass a one-use permission with `Client.close(client, context: grant,
 timeout: remaining_ms)`. The configured cleanup provider receives it under
 `:cleanup_context` and can atomically claim it before returning headers.
 
+Use `request_headers_phase: :before_dns` when a rejected ordinary credential must
+also prevent DNS resolution. Endpoint approval still runs first. When a network policy is configured,
+the default `:after_dns` checks the resolved addresses before loading credentials. Supply
+`:prepare_request` to check permission before DNS and dialing on every wire attempt, including cleanup. It takes
+the per-attempt context and returns `:ok` or `{:error, reason}` with an atom reason.
+Keep single-use claims in `:cleanup_headers` so a failed dial cannot consume them.
+
 The HTTP `:timeout` applies to the whole operation, including SSE recovery.
 For example, `limits: [dns_timeout: 1000, connect_timeout: 5000,
 stream_handshake_timeout: 15000]` caps resolution, dialing and waiting for

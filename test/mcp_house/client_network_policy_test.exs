@@ -52,6 +52,86 @@ defmodule McpHouse.ClientNetworkPolicyTest do
     refute_received {^owner, "tools/list", _host}
   end
 
+  test "revoked credentials stop a stateful POST, GET and DELETE before name resolution" do
+    owner = self()
+    tls = tls_config()
+    address = {127, 0, 0, 1}
+    denied = :atomics.new(1, [])
+
+    port =
+      listen(
+        [scheme: :https, ip: address, thousand_island_options: [transport_options: tls]],
+        fn conn ->
+          send(owner, {:wire, conn.method})
+          {:ok, body, conn} = read_body(conn)
+
+          case Jason.decode!(body) do
+            %{"method" => "initialize"} = request ->
+              conn
+              |> put_resp_header("mcp-session-id", "one")
+              |> reply(request, %{"protocolVersion" => "2025-11-25", "capabilities" => %{}})
+
+            %{"method" => "notifications/initialized"} ->
+              send_resp(conn, 202, "")
+          end
+        end
+      )
+
+    policy = [
+      resolver: fn "mcp.invalid" ->
+        send(owner, :dns)
+        {:ok, [address]}
+      end,
+      allow_address: fn _, ip -> ip == address end,
+      cacerts: tls[:cacerts]
+    ]
+
+    ordinary = fn ctx ->
+      send(owner, {:ordinary, ctx.http_method})
+      if :atomics.get(denied, 1) == 1, do: {:error, :revoked}, else: {:ok, []}
+    end
+
+    cleanup = fn
+      %{purpose: :cleanup} = ctx ->
+        send(owner, {:cleanup, ctx.http_method})
+        {:error, :revoked}
+
+      _ ->
+        :ok
+    end
+
+    assert {:ok, client} =
+             Client.connect("https://mcp.invalid:#{port}/mcp",
+               protocol_version: "2025-11-25",
+               network_policy: policy,
+               request_headers_phase: :before_dns,
+               request_headers: ordinary,
+               prepare_request: cleanup,
+               cleanup_headers: fn _ ->
+                 send(owner, :claim)
+                 {:ok, []}
+               end
+             )
+
+    for _ <- 1..2 do
+      assert_receive {:ordinary, "POST"}
+      assert_receive :dns
+      assert_receive {:wire, "POST"}
+    end
+
+    :atomics.put(denied, 1, 1)
+    assert {:error, {:credentials_denied, :revoked}} = Client.list_tools(client)
+    assert {:ok, stream} = Client.open_session_stream(client)
+    assert {:error, {:credentials_denied, :revoked}} = Client.await(stream)
+    assert {:error, {:admission_denied, :revoked}} = Client.close(client)
+    assert_received {:ordinary, "POST"}
+    assert_received {:ordinary, "GET"}
+    assert_received {:cleanup, "DELETE"}
+    refute_received :dns
+    refute_received {:wire, _}
+    refute_received :claim
+  end
+
   test "rejects a mixed DNS answer with an unapproved address before reading credentials" do
     owner = self()
 

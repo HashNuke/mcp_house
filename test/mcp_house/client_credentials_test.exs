@@ -5,6 +5,83 @@ defmodule McpHouse.ClientCredentialsTest do
 
   alias McpHouse.Client
 
+  test "a preflight denial can stop an anonymous request before DNS" do
+    owner = self()
+
+    assert {:error, {:admission_denied, :retired}} =
+             Client.connect("http://mcp.invalid/mcp",
+               prepare_request: fn %{purpose: :operation} -> {:error, :retired} end,
+               network_policy: [
+                 allow_loopback_http: true,
+                 resolver: fn _ ->
+                   send(owner, :dns)
+                   {:error, :offline}
+                 end
+               ]
+             )
+
+    refute_received :dns
+  end
+
+  test "opt-in credential denial follows endpoint approval and precedes DNS" do
+    owner = self()
+    url = "https://mcp.invalid/mcp"
+
+    provider = fn %{http_method: "POST"} ->
+      send(owner, :headers)
+      {:error, :revoked}
+    end
+
+    policy = [
+      allow_endpoint: fn _ ->
+        send(owner, :approved)
+        true
+      end,
+      resolver: fn _ ->
+        send(owner, :dns)
+        {:error, :unreachable}
+      end
+    ]
+
+    opts = [network_policy: policy, request_headers: provider, request_headers_phase: :before_dns]
+
+    assert {:error, {:credentials_denied, :revoked}} = Client.connect(url, opts)
+    assert_received :approved
+    assert_received :headers
+    refute_received :dns
+
+    denied = Keyword.put(policy, :allow_endpoint, fn _ -> false end)
+
+    assert {:error, {:network_policy, :endpoint_denied}} =
+             Client.connect(url, Keyword.put(opts, :network_policy, denied))
+
+    refute_received :headers
+    refute_received :dns
+  end
+
+  test "cleanup preflight can withhold DELETE before a single-use grant is claimed" do
+    {url, marker} = endpoint()
+    owner = self()
+    permission = make_ref()
+
+    {:ok, client} =
+      Client.connect(url,
+        protocol_version: "2025-11-25",
+        prepare_request: fn
+          %{http_method: "DELETE", cleanup_context: ^permission} -> {:error, :revoked}
+          _ -> :ok
+        end,
+        cleanup_headers: fn _ ->
+          send(owner, :claimed)
+          {:ok, []}
+        end
+      )
+
+    assert {:error, {:admission_denied, :revoked}} = Client.close(client, context: permission)
+    refute_received :claimed
+    refute_received {^marker, "DELETE", _}
+  end
+
   test "reuses scoped OAuth headers and checks admission for each tool request" do
     {url, marker} = endpoint()
     owner = self()
@@ -247,6 +324,10 @@ defmodule McpHouse.ClientCredentialsTest do
              Client.connect(url,
                protocol_version: "2025-11-25",
                request_headers: live,
+               prepare_request: fn context ->
+                 send(owner, {:preflight, context.http_method, context.resuming?})
+                 :ok
+               end,
                cleanup_headers: grant
              )
 
@@ -263,6 +344,7 @@ defmodule McpHouse.ClientCredentialsTest do
     assert_received {:grant, "POST"}
     assert_received {:grant, "POST"}
     assert_received {:grant, "GET"}
+    assert_received {:preflight, "GET", true}
     assert_received {^marker, "resumed cleanup", headers}
     assert {"authorization", "Bearer saved"} in headers
     assert_received {^marker, "cleanup ping reply", ping_headers}
@@ -291,6 +373,32 @@ defmodule McpHouse.ClientCredentialsTest do
     assert_received {^marker, "DELETE", headers}
     assert {"mcp-session-id", "session"} in headers
     refute_received {^marker, "notifications/initialized", _headers}
+  end
+
+  test "automatic retirement runs non-consuming preflight without an explicit grant" do
+    {url, marker} = endpoint(:invalid_initialize)
+    owner = self()
+
+    assert {:error, :invalid_response} =
+             Client.connect(url,
+               protocol_version: "2025-11-25",
+               prepare_request: fn
+                 %{http_method: "DELETE", session_id: "session"} = ctx ->
+                   send(owner, {:retiring, ctx[:cleanup_context]})
+                   {:error, :grant_required}
+
+                 _ ->
+                   :ok
+               end,
+               cleanup_headers: fn _ ->
+                 send(owner, :claimed)
+                 {:ok, []}
+               end
+             )
+
+    assert_received {:retiring, nil}
+    refute_received :claimed
+    refute_received {^marker, "DELETE", _}
   end
 
   test "attempts retirement of a session ID received with an invalid initialize body" do

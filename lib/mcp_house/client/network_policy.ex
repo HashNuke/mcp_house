@@ -12,21 +12,56 @@ defmodule McpHouse.Client.NetworkPolicy do
   @doc false
   def targets(%URI{host: host}, nil), do: {:ok, [host], []}
 
-  def targets(%URI{host: host} = endpoint, opts) when is_list(opts) do
+  def targets(endpoint, opts), do: resolved_targets(endpoint, opts)
+
+  @doc false
+  def resolved_targets(endpoint, opts) do
+    with {:ok, tls_opts} <- endpoint_options(endpoint, opts),
+         {:ok, addresses} <- addresses(endpoint, opts) do
+      {:ok, addresses, tls_opts}
+    end
+  end
+
+  @doc """
+  Checks the URI and its endpoint policy and returns the configured TLS options.
+  The transport uses this check before invoking a host preflight or resolving addresses.
+
+      iex> McpHouse.Client.NetworkPolicy.endpoint_options(URI.parse("http://example.test"), [])
+      {:error, {:network_policy, :https_required}}
+  """
+  def endpoint_options(%URI{}, nil), do: {:ok, []}
+
+  def endpoint_options(%URI{} = endpoint, opts) when is_list(opts) do
     with :ok <- validate_opts(opts),
          :ok <- allow_scheme(endpoint, opts),
          :ok <- allow_endpoint(endpoint, opts[:allow_endpoint]),
-         {:ok, tls_opts} <- tls_opts(opts),
-         {:ok, addresses} <- resolve(host, opts),
+         {:ok, tls} <- tls_opts(opts) do
+      {:ok, tls}
+    else
+      {:error, reason} -> {:error, {:network_policy, reason}}
+    end
+  end
+
+  def endpoint_options(_endpoint, _opts), do: {:error, {:network_policy, :invalid_options}}
+
+  @doc """
+  Resolves an endpoint that has passed `endpoint_options/2` and applies its address policy.
+
+      iex> uri = URI.parse("https://example.test")
+      iex> McpHouse.Client.NetworkPolicy.addresses(uri, resolver: fn _ -> {:ok, [{10, 0, 0, 1}]} end)
+      {:error, {:network_policy, :address_denied}}
+  """
+  def addresses(%URI{host: host}, nil), do: resolve(host, [])
+
+  def addresses(%URI{host: host} = endpoint, opts) do
+    with {:ok, addresses} <- resolve(host, opts),
          true <- Enum.all?(addresses, &allowed?(&1, endpoint, opts)) do
-      {:ok, addresses, tls_opts}
+      {:ok, addresses}
     else
       false -> {:error, {:network_policy, :address_denied}}
       {:error, reason} -> {:error, {:network_policy, reason}}
     end
   end
-
-  def targets(_endpoint, _opts), do: {:error, {:network_policy, :invalid_options}}
 
   defp validate_opts(opts) do
     if Keyword.keyword?(opts) and
@@ -69,13 +104,6 @@ defmodule McpHouse.Client.NetworkPolicy do
         {:error, :invalid_options}
     end
   end
-
-  @doc false
-  def resolved_targets(%URI{host: host}, nil) do
-    with {:ok, addresses} <- resolve(host, []), do: {:ok, addresses, []}
-  end
-
-  def resolved_targets(endpoint, opts), do: targets(endpoint, opts)
 
   defp resolve(host, opts) do
     resolver = Keyword.get(opts, :resolver, &default_resolver/1)

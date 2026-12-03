@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Streamable HTTP clients can reject ordinary credentials before DNS with `request_headers_phase: :before_dns` and check admission for each wire attempt, including retirement, before DNS or dialing with `:prepare_request`. The final cleanup header provider can still claim its grant immediately before the write.
+
 ## 0.5.0 - 2026-12-03
 
 ### Added

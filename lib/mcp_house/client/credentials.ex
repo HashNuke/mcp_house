@@ -9,8 +9,11 @@ defmodule McpHouse.Client.Credentials do
   @max_headers 64
 
   def new(opts) do
-    fields = [:headers, :request_headers, :cleanup_headers, :header_max_bytes]
-    bounded? = Keyword.has_key?(opts, :limits) or not is_nil(opts[:network_policy])
+    fields = [:headers, :request_headers, :cleanup_headers, :prepare_request, :header_max_bytes]
+
+    bounded? =
+      Keyword.has_key?(opts, :limits) or not is_nil(opts[:network_policy]) or
+        opts[:request_headers_phase] == :before_dns
 
     managed? =
       Enum.any?(fields, &Keyword.has_key?(opts, &1)) or not is_nil(opts[:admit]) or
@@ -21,6 +24,8 @@ defmodule McpHouse.Client.Credentials do
       bounded: bounded?,
       static: Keyword.get(opts, :headers, []),
       provider: opts[:request_headers],
+      headers_phase: Keyword.get(opts, :request_headers_phase, :after_dns),
+      prepare_request: opts[:prepare_request],
       cleanup: opts[:cleanup_headers],
       max_bytes: Keyword.get(opts, :header_max_bytes, 8192)
     }

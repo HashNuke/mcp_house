@@ -132,6 +132,10 @@ defmodule McpHouse.Client do
   Supply static custom `:headers` or a unary `:request_headers` provider returning
   `{:ok, headers}` or `{:error, reason}`, where reason is an atom. The client
   validates header names and values and scopes them to the configured endpoint.
+  To prepare ordinary credentials once per attempt before resolving the hostname,
+  set `:request_headers_phase` to `:before_dns`. Endpoint policy runs first.
+  With a network policy the default, `:after_dns`, first vets resolved addresses.
+  Both modes enforce the configured address policy before dialing and run `:admit` before writing.
   Set `:header_max_bytes` to change the combined credential header limit (8192
   by default). The client accepts up to 64 fields and charges the byte lengths
   of name and value plus four bytes per field. For example, 32 fields with
@@ -145,6 +149,12 @@ defmodule McpHouse.Client do
   A `:cleanup_headers` provider separately authorizes retirement
   requests with a complete set of existing headers. Use a saved snapshot in
   this provider so it can retire a session without renewing its credentials.
+  Optionally supply `:prepare_request`, a unary, non-consuming check that returns
+  `:ok` or `{:error, reason}` with an atom reason. It receives the same attempt
+  context as `:admit` for every wire attempt after endpoint approval and before DNS or dialing,
+  including on cancellation POSTs and resumed cleanup GETs. Denial returns
+  `{:error, {:admission_denied, reason}}`. Keep any one-use claim in
+  `:cleanup_headers`, which runs after connection establishment.
   When using scoped headers, admission, or a bounded bearer provider,
   retirement requires this grant.
 
@@ -179,7 +189,8 @@ defmodule McpHouse.Client do
       {:error, {:network_policy, :endpoint_denied}}
   """
   def connect(url, opts \\ []) when is_binary(url) do
-    with {:ok, endpoint} <- parse_endpoint(url),
+    with :ok <- validate_headers_phase(opts),
+         {:ok, endpoint} <- parse_endpoint(url),
          {:ok, limits} <-
            Limits.new(Keyword.get(opts, :limits, []), Keyword.get(opts, :timeout, 30_000)) do
       client = endpoint |> new_client(opts) |> Map.put(:limits, limits)
@@ -236,6 +247,12 @@ defmodule McpHouse.Client do
   end
 
   defp install_stdio_handler(_client, _transport), do: :ok
+
+  defp validate_headers_phase(opts) do
+    if Keyword.get(opts, :request_headers_phase, :after_dns) in [:before_dns, :after_dns],
+      do: :ok,
+      else: {:error, :invalid_request_headers_phase}
+  end
 
   defp new_client(endpoint, opts) do
     %__MODULE__{
@@ -1281,6 +1298,8 @@ defmodule McpHouse.Client do
       authorize: fn context, wire, deadline ->
         Credentials.headers(client.credentials, client.bearer_token, context, wire, deadline)
       end,
+      request_headers_phase: Map.get(client.credentials, :headers_phase, :after_dns),
+      prepare_request: Map.get(client.credentials, :prepare_request),
       bounded_callbacks: client.credentials.bounded,
       network_policy: client.network_policy,
       admit: client.admit,

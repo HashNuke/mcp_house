@@ -7,6 +7,14 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
   @sdk Path.expand("../../vendor/mcp-python-sdk", __DIR__)
   @revision "2025-11-25"
 
+  test "the pinned Python client completes auth before lookup and connect on POST, GET and DELETE" do
+    python = Path.join(System.get_env("MCP_PYTHON_SDK_PATH", @sdk), ".venv/bin/python")
+    script = Path.expand("../support/python_credential_order.py", __DIR__)
+    {output, status} = System.cmd(python, ["-B", script], stderr_to_stdout: true)
+    assert status == 0, output
+    assert output =~ "6 passed"
+  end
+
   test "strict legacy profile resumes one tool POST, cancels the active ID and retires the session" do
     {port, url} = start_peer([])
     owner = self()
@@ -16,6 +24,11 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
                protocol_version: @revision,
                network_policy: [allow_loopback_http: true],
                limits: [setup_timeout: 2_000, cleanup_timeout: 2_000, sse_stream_bytes: 4096],
+               request_headers_phase: :before_dns,
+               prepare_request: fn context ->
+                 send(owner, {:preflight, context.purpose, context.http_method})
+                 :ok
+               end,
                request_headers: fn %{purpose: purpose} ->
                  {:ok, [{"x-test-profile", Atom.to_string(purpose)}]}
                end,
@@ -81,6 +94,8 @@ defmodule McpHouse.ClientPythonOutboundPolicyTest do
              request["session"] == session and request["version"] == @revision
            end)
 
+    assert_received {:preflight, :cleanup, "POST"}
+    assert_received {:preflight, :cleanup, "DELETE"}
     assert_received :resume_admitted
     assert Enum.all?([listing, poll, slow], &(&1["profile"] == "operation"))
     assert poll["tool"] == "poll_echo"

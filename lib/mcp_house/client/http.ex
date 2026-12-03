@@ -27,6 +27,8 @@ defmodule McpHouse.Client.HTTP do
       handle_request: Keyword.get(opts, :on_request),
       bounded_callbacks: Keyword.get(opts, :bounded_callbacks, false),
       authorize: Keyword.get(opts, :authorize),
+      headers_phase: Keyword.get(opts, :request_headers_phase, :after_dns),
+      prepare_request: Keyword.get(opts, :prepare_request),
       network_policy: Keyword.get(opts, :network_policy),
       admit: Keyword.get(opts, :admit),
       request_context: Keyword.get(opts, :request_context, %{}),
@@ -69,8 +71,7 @@ defmodule McpHouse.Client.HTTP do
     result =
       with :ok <- check_deadline(deadline),
            :ok <- check_size(body_size(body), state.limits, :request_bytes),
-           {:ok, addresses, tls_opts} <- targets(endpoint, state, deadline),
-           {:ok, wire_headers} <- prepare_headers(state, headers, deadline) do
+           {:ok, wire_headers, targets} <- prepare_attempt(endpoint, state, headers, deadline) do
         endpoint
         |> request_once(
           method,
@@ -79,7 +80,7 @@ defmodule McpHouse.Client.HTTP do
           response,
           deadline,
           state,
-          {addresses, tls_opts}
+          targets
         )
         |> maybe_resume_after_disconnect(state)
       end
@@ -89,25 +90,54 @@ defmodule McpHouse.Client.HTTP do
     |> maybe_resume(endpoint, headers, response, deadline)
   end
 
-  defp targets(
+  defp prepare_attempt(endpoint, state, headers, deadline) do
+    dns_deadline = Deadline.cap(deadline, state.limits.dns_timeout)
+
+    with {:ok, tls_opts} <- endpoint_options(endpoint, state.network_policy, dns_deadline) do
+      dns_remaining = Deadline.remaining(dns_deadline)
+
+      with :ok <- admission(state.prepare_request, state.request_context, deadline),
+           {:ok, prepared} <- prepare_before_dns(state, headers, deadline),
+           {:ok, addresses} <- addresses(endpoint, state, Deadline.cap(deadline, dns_remaining)),
+           {:ok, wire} <- prepare_after_dns(state, prepared, deadline) do
+        {:ok, wire, {addresses, tls_opts}}
+      end
+    end
+  end
+
+  defp endpoint_options(_endpoint, nil, _deadline), do: {:ok, []}
+
+  defp endpoint_options(endpoint, policy, deadline) do
+    policy_call(deadline, fn -> NetworkPolicy.endpoint_options(endpoint, policy) end)
+  end
+
+  defp addresses(
          endpoint,
          %{network_policy: nil, limits: %{dns_timeout: nil, connect_timeout: nil}},
          _deadline
        ),
-       do: NetworkPolicy.targets(endpoint, nil)
+       do: {:ok, [endpoint.host]}
 
-  defp targets(endpoint, state, deadline) do
-    Deadline.run(
-      Deadline.cap(deadline, state.limits.dns_timeout),
-      fn -> NetworkPolicy.resolved_targets(endpoint, state.network_policy) end,
-      {:error, {:network_policy, :policy_failed}}
-    )
+  defp addresses(endpoint, state, deadline) do
+    policy_call(deadline, fn -> NetworkPolicy.addresses(endpoint, state.network_policy) end)
   end
 
-  defp prepare_headers(%{request_context: %{purpose: :cleanup}}, headers, _deadline),
+  defp policy_call(deadline, fun),
+    do: Deadline.run(deadline, fun, {:error, {:network_policy, :policy_failed}})
+
+  defp prepare_before_dns(%{request_context: %{purpose: :cleanup}}, headers, _deadline),
     do: {:ok, headers}
 
-  defp prepare_headers(state, headers, deadline), do: authorize(state, headers, deadline)
+  defp prepare_before_dns(%{headers_phase: :before_dns} = state, headers, deadline),
+    do: authorize(state, headers, deadline)
+
+  defp prepare_before_dns(_state, headers, _deadline), do: {:ok, headers}
+
+  defp prepare_after_dns(%{request_context: %{purpose: :cleanup}}, headers, _deadline),
+    do: {:ok, headers}
+
+  defp prepare_after_dns(%{headers_phase: :before_dns}, headers, _deadline), do: {:ok, headers}
+  defp prepare_after_dns(state, headers, deadline), do: authorize(state, headers, deadline)
 
   defp finalize_headers(%{request_context: %{purpose: :cleanup}} = state, headers, deadline),
     do: authorize(state, headers, deadline)
@@ -243,15 +273,17 @@ defmodule McpHouse.Client.HTTP do
 
   defp mark_write_attempt(_state, _method, _id), do: :ok
 
-  defp admit_request(%{admit: nil}, _deadline), do: :ok
   defp admit_request(%{request_context: %{purpose: :cleanup}}, _deadline), do: :ok
 
-  defp admit_request(%{admit: admit, request_context: context}, deadline)
-       when is_function(admit, 1) do
+  defp admit_request(state, deadline), do: admission(state.admit, state.request_context, deadline)
+
+  defp admission(nil, _context, _deadline), do: :ok
+
+  defp admission(admit, context, deadline) when is_function(admit, 1) do
     Deadline.run(deadline, fn -> call_admission(admit, context) end, {:error, :admission_failed})
   end
 
-  defp admit_request(_state, _deadline), do: {:error, :invalid_admission}
+  defp admission(_invalid, _context, _deadline), do: {:error, :invalid_admission}
 
   defp call_admission(admit, context) do
     case admit.(context) do
