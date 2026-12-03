@@ -38,7 +38,9 @@ defmodule McpHouse.Client do
     :stream_options,
     :connection_ref,
     :on_elicitation,
-    :input_max_rounds
+    :input_max_rounds,
+    :admit,
+    :submission
   ]
 
   @doc """
@@ -59,6 +61,10 @@ defmodule McpHouse.Client do
   parameters and returns a map with action accept, decline, or cancel.
   Include content in an accepted form answer. Set :input_max_rounds to
   limit modern continuations (default 10).
+
+  Set :admit to a function receiving the HTTP request context immediately
+  before the write. Return :ok or {:error, reason}, where reason is an atom.
+  The context includes the endpoint, HTTP and RPC methods, and session ID.
   """
   def connect(url, opts \\ []) when is_binary(url) do
     with {:ok, endpoint} <- parse_endpoint(url) do
@@ -113,7 +119,8 @@ defmodule McpHouse.Client do
       bearer_token: Keyword.get(opts, :bearer_token),
       connection_ref: make_ref(),
       on_elicitation: Keyword.get(opts, :on_elicitation),
-      input_max_rounds: Keyword.get(opts, :input_max_rounds, 10)
+      input_max_rounds: Keyword.get(opts, :input_max_rounds, 10),
+      admit: Keyword.get(opts, :admit)
     }
   end
 
@@ -207,18 +214,42 @@ defmodule McpHouse.Client do
   Pass a tool definition from list_tools/2 to send annotated parameter
   headers on the first attempt. On a 2026-07-28 header mismatch, the client
   looks up the current definition and retries once if the headers changed.
+
+  On HTTP, set :submission_errors to true to classify failures as
+  :not_submitted, :remote_error, or :outcome_unknown.
   """
   def call_tool(%__MODULE__{} = client, tool, arguments, opts \\ []) when is_map(arguments) do
     {name, schema} = tool_definition(tool)
     {meta, notify} = progress_options(opts)
-    client = %{client | on_notification: notify}
+    submission = new_submission(client, opts)
+    client = %{client | on_notification: notify, submission: submission}
 
-    if client.protocol_version == @revision and is_struct(client.endpoint, URI) do
-      call_modern_tool(client, name, schema, arguments, meta)
-    else
-      send_tool_call(client, name, arguments, [], meta)
-    end
+    result =
+      if client.protocol_version == @revision and is_struct(client.endpoint, URI) do
+        call_modern_tool(client, name, schema, arguments, meta)
+      else
+        send_tool_call(client, name, arguments, [], meta)
+      end
+
+    classify_submission(result, submission)
   end
+
+  defp new_submission(%{endpoint: %URI{}}, opts) do
+    if Keyword.get(opts, :submission_errors) == true, do: :atomics.new(1, [])
+  end
+
+  defp new_submission(_client, _opts), do: nil
+
+  defp classify_submission({:error, {:rpc, _error} = reason}, submission)
+       when not is_nil(submission),
+       do: {:error, {:remote_error, reason}}
+
+  defp classify_submission({:error, reason}, submission) when not is_nil(submission) do
+    category = if :atomics.get(submission, 1) == 0, do: :not_submitted, else: :outcome_unknown
+    {:error, {category, reason}}
+  end
+
+  defp classify_submission(result, _submission), do: result
 
   defp call_modern_tool(client, name, schema, arguments, meta) do
     with {:ok, json} <- Jason.encode(arguments, maps: :strict),
@@ -695,7 +726,7 @@ defmodule McpHouse.Client do
     envelope = if response == :notification, do: envelope, else: Map.put(envelope, "id", response)
 
     with {:ok, body} <- Jason.encode(envelope) do
-      result = exchange(client, headers, body, response)
+      result = exchange(client, method, headers, body, response)
 
       if method == "tools/call" and client.protocol_version == @revision,
         do: result,
@@ -706,7 +737,7 @@ defmodule McpHouse.Client do
   defp request_id(%{request_id: id}, "tools/call") when is_integer(id), do: id
   defp request_id(_client, _method), do: System.unique_integer([:positive])
 
-  defp exchange(%{endpoint: {:stdio, transport}} = client, _headers, body, response),
+  defp exchange(%{endpoint: {:stdio, transport}} = client, _method, _headers, body, response),
     do:
       Stdio.exchange(
         transport,
@@ -717,8 +748,8 @@ defmodule McpHouse.Client do
         client.on_dispatched
       )
 
-  defp exchange(client, headers, body, response),
-    do: http_exchange(client, "POST", headers, body, response)
+  defp exchange(client, rpc_method, headers, body, response),
+    do: http_exchange(client, "POST", headers, body, response, rpc_method)
 
   defp server_request_handler(%{protocol_version: @handshake_revision} = client) do
     fn request ->
@@ -735,9 +766,12 @@ defmodule McpHouse.Client do
 
   defp server_request_handler(_client), do: nil
 
-  defp http_exchange(client, method, headers, body, response) do
+  defp http_exchange(client, method, headers, body, response, rpc_method \\ nil) do
     opts = [
       authorize: fn -> bearer_headers(client) end,
+      admit: client.admit,
+      request_context: %{rpc_method: rpc_method, session_id: client.session_id},
+      submission: if(rpc_method == "tools/call", do: client.submission),
       on_notification: client.on_notification,
       on_request: server_request_handler(client),
       on_dispatched: client.on_dispatched,

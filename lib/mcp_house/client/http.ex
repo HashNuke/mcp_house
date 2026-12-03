@@ -20,6 +20,9 @@ defmodule McpHouse.Client.HTTP do
       notify: Keyword.get(opts, :on_notification),
       handle_request: Keyword.get(opts, :on_request),
       authorize: Keyword.get(opts, :authorize),
+      admit: Keyword.get(opts, :admit),
+      request_context: Keyword.get(opts, :request_context, %{}),
+      submission: Keyword.get(opts, :submission),
       dispatched: Keyword.get(opts, :on_dispatched),
       on_open: Keyword.get(opts, :on_open),
       long_lived: Keyword.get(opts, :long_lived),
@@ -75,13 +78,9 @@ defmodule McpHouse.Client.HTTP do
          ) do
       {:ok, conn} ->
         try do
-          case HTTP.request(conn, method, path(endpoint), headers, body) do
-            {:ok, conn, ref} ->
-              mark_dispatched(state, method, response)
-              receive_response(conn, ref, response, deadline, state)
-
-            {:error, _conn, error} ->
-              transport_error(error)
+          with :ok <- admit_request(state, endpoint, method),
+               :ok <- check_deadline(deadline) do
+            send_wire_request(conn, endpoint, method, headers, body, response, deadline, state)
           end
         after
           HTTP.close(conn)
@@ -90,6 +89,42 @@ defmodule McpHouse.Client.HTTP do
       {:error, error} ->
         transport_error(error)
     end
+  end
+
+  defp send_wire_request(conn, endpoint, method, headers, body, response, deadline, state) do
+    if state.submission && method == "POST", do: :atomics.put(state.submission, 1, 1)
+
+    case HTTP.request(conn, method, path(endpoint), headers, body) do
+      {:ok, conn, ref} ->
+        mark_dispatched(state, method, response)
+        receive_response(conn, ref, response, deadline, state)
+
+      {:error, _conn, error} ->
+        transport_error(error)
+    end
+  end
+
+  defp admit_request(%{admit: nil}, _endpoint, _method), do: :ok
+
+  defp admit_request(%{admit: admit, request_context: context}, endpoint, method)
+       when is_function(admit, 1) do
+    context = Map.merge(context, %{endpoint: endpoint, http_method: method})
+
+    case admit.(context) do
+      :ok -> :ok
+      {:error, reason} when is_atom(reason) -> {:error, {:admission_denied, reason}}
+      _ -> {:error, :invalid_admission}
+    end
+  rescue
+    _error -> {:error, :admission_failed}
+  catch
+    _kind, _reason -> {:error, :admission_failed}
+  end
+
+  defp admit_request(_state, _endpoint, _method), do: {:error, :invalid_admission}
+
+  defp check_deadline(deadline) do
+    if System.monotonic_time(:millisecond) < deadline, do: :ok, else: {:error, :timeout}
   end
 
   defp mark_dispatched(%{dispatched: dispatch}, "POST", id)
@@ -306,14 +341,11 @@ defmodule McpHouse.Client.HTTP do
 
   defp complete_response(result, _state), do: result
 
-  defp decode_message(data, id, %{status: status, headers: headers}) do
+  defp decode_message(data, id, %{status: status, headers: headers, submission: submission}) do
     case Jason.decode(data) do
-      {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "error" => %{"code" => -32_020} = error}}
-      when status == 400 ->
-        {:error, {:http_header_mismatch, error}}
-
-      {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "error" => error}} when is_map(error) ->
-        {:error, {:rpc, error}}
+      {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "error" => error} = message}
+      when is_map(error) or not is_nil(submission) ->
+        decode_rpc_error(message, error, status, submission)
 
       _ when status not in 200..299 ->
         {:error, {:http, status}}
@@ -328,6 +360,24 @@ defmodule McpHouse.Client.HTTP do
         {:error, :invalid_response}
     end
   end
+
+  defp decode_rpc_error(message, error, status, nil) when is_map(message),
+    do: rpc_error(error, status)
+
+  defp decode_rpc_error(
+         message,
+         %{"code" => code, "message" => detail} = error,
+         status,
+         _submission
+       )
+       when is_integer(code) and is_binary(detail) and not is_map_key(message, "result"),
+       do: rpc_error(error, status)
+
+  defp decode_rpc_error(_message, _error, _status, _submission),
+    do: {:error, :invalid_response}
+
+  defp rpc_error(%{"code" => -32_020} = error, 400), do: {:error, {:http_header_mismatch, error}}
+  defp rpc_error(error, _status), do: {:error, {:rpc, error}}
 
   defp decode_server_message(message) do
     case Map.fetch(message, "id") do
