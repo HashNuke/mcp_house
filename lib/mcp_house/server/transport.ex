@@ -5,6 +5,7 @@ defmodule McpHouse.Server.Transport do
   alias Plug.Conn.Utils
   @revision "2026-07-28"
   @version_key "io.modelcontextprotocol/protocolVersion"
+  @body_limit 1_048_576
   @caps_key "io.modelcontextprotocol/clientCapabilities"
 
   def read(conn, origins) do
@@ -50,14 +51,14 @@ defmodule McpHouse.Server.Transport do
   end
 
   defp read_json(%{body_params: %Plug.Conn.Unfetched{}} = conn) do
-    case read_body(conn, length: 1_048_576) do
-      {:ok, raw, conn} ->
+    case read_body(conn, length: @body_limit + 1) do
+      {:ok, raw, conn} when byte_size(raw) <= @body_limit ->
         case Jason.decode(raw) do
           {:ok, body} -> {:ok, conn, body}
           _ -> {:parse_error, conn}
         end
 
-      {:more, _, conn} ->
+      {tag, _, conn} when tag in [:ok, :more] ->
         reject(conn, 413)
 
       {:error, _} ->

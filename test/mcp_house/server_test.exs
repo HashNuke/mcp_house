@@ -271,4 +271,23 @@ defmodule McpHouse.ServerTest do
 
     refute_received {:called, _, _}
   end
+
+  defmodule OvershootingAdapter do
+    def read_req_body(state, _opts), do: {:ok, state.req_body, %{state | req_body: ""}}
+    defdelegate send_resp(state, status, headers, body), to: Plug.Adapters.Test.Conn
+  end
+
+  test "enforces its exact raw byte limit even when an adapter overshoots", %{opts: opts} do
+    headers = call("hi").req_headers
+
+    for {size, expected} <- [{1_048_576, 400}, {1_048_577, 413}] do
+      conn = Plug.Test.conn(:post, "/mcp", String.duplicate(" ", size))
+      {_, state} = conn.adapter
+
+      response =
+        Server.call(%{conn | req_headers: headers, adapter: {OvershootingAdapter, state}}, opts)
+
+      assert response.status == expected
+    end
+  end
 end
