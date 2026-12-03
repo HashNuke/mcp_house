@@ -31,7 +31,7 @@ class Probe:
         self.events = []
         self.checked = asyncio.Event()
         self.seen = asyncio.Event()
-        self.closed = asyncio.Event()
+        self.initialized = asyncio.Event()
         self.port = None
 
     def mark(self, phase, label):
@@ -84,18 +84,17 @@ class Probe:
                 ).encode()
                 status = "200 OK"
             elif method == "GET":
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n:\n\n\r\n"
-                )
-                await writer.drain()
-                await self.closed.wait()
-                return
+                # A session may decline the optional notification stream.
+                headers["allow"] = "POST, DELETE"
+                status = "405 Method Not Allowed"
             else:
                 status = "202 Accepted" if method == "POST" else "204 No Content"
             headers.update({"connection": "close", "content-length": str(len(payload))})
             header = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
             writer.write(f"HTTP/1.1 {status}\r\n{header}\r\n".encode() + payload)
             await writer.drain()
+            if rpc == "notifications/initialized":
+                self.initialized.set()
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -170,6 +169,7 @@ async def case(target, allow):
                                 )
                             )
                         )
+                        await state.initialized.wait()
                         if target == "tools/list":
                             await write.send(
                                 SessionMessage(
@@ -203,9 +203,9 @@ async def case(target, allow):
             assert events == ["auth"], events
         print(target, "allow" if allow else "deny", " ".join(events), flush=True)
     finally:
-        state.closed.set()
         server.close()
-        await server.wait_closed()
+        server.close_clients()
+        await asyncio.wait_for(server.wait_closed(), timeout=2)
         loop.getaddrinfo = resolve
         probe = None
 
