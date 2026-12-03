@@ -21,17 +21,21 @@ defmodule McpHouse.Server.Handshake do
     select_profile(get_req_header(conn, "mcp-protocol-version"), conn, body, config)
   end
 
+  defp select_profile(_, _, _, %{versions: []}), do: :modern
+
   defp select_profile([@modern], conn, _, %{modern: true}) do
     if get_req_header(conn, "mcp-session-id") == [], do: :modern, else: {:error, 400}
   end
 
   defp select_profile([@modern], _, _, _), do: {:error, 400}
-  defp select_profile(_, _, _, %{versions: []}), do: :modern
 
   defp select_profile(version, conn, body, config) do
     cond do
       Headers.duplicated?(conn) or length(get_req_header(conn, "mcp-session-id")) > 1 ->
         {:error, 400}
+
+      future_modern_offer?(version, conn, body, config) ->
+        :modern
 
       modern_fields?(conn, body) ->
         {:error, 400}
@@ -40,6 +44,12 @@ defmodule McpHouse.Server.Handshake do
         request(conn, body, version, config)
     end
   end
+
+  defp future_modern_offer?([rev], conn, body, %{modern: true}) when rev not in @legacy do
+    get_req_header(conn, "mcp-session-id") == [] and modern_meta?(body)
+  end
+
+  defp future_modern_offer?(_, _, _, _), do: false
 
   defp modern_fields?(conn, body) do
     Enum.any?(conn.req_headers, fn {name, _} -> modern_header?(name) end) or modern_meta?(body)

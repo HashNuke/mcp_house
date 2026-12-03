@@ -273,4 +273,60 @@ defmodule McpHouse.ServerHandshakeTest do
       opts
     )
   end
+
+  test "RPC errors from a live session preserve 404 for session loss", %{opts: opts} do
+    id = open(opts)
+
+    for {body, code} <- [
+          {rpc("resources/list"), -32_601},
+          {rpc("tools/call", %{"name" => "absent"}), -32_602}
+        ] do
+      conn = req(opts, body, @newer, id)
+      assert conn.status == 200
+      assert Jason.decode!(conn.resp_body)["error"]["code"] == code
+    end
+
+    assert req(opts, rpc("ping"), @newer, id).status == 200
+  end
+
+  test "mixed mounts preserve modern version negotiation and default stateless behavior", %{
+    raw: raw
+  } do
+    modern = "2026-07-28"
+    future = "2027-01-01"
+
+    for versions <- [[modern], [modern, @newer]] do
+      opts =
+        raw
+        |> Keyword.delete(:sessions)
+        |> Keyword.put(:protocol_versions, versions)
+        |> Server.init()
+
+      body =
+        rpc("server/discover", %{
+          "_meta" => %{
+            "io.modelcontextprotocol/protocolVersion" => future,
+            "io.modelcontextprotocol/clientCapabilities" => %{}
+          }
+        })
+
+      headers = [{"mcp-method", "server/discover"}, {"mcp-protocol-version", future}]
+      conn = raw_request(opts, :post, body, headers)
+
+      assert %{"error" => %{"code" => -32_022, "data" => %{"supported" => [^modern]}}} =
+               Jason.decode!(conn.resp_body)
+
+      current =
+        put_in(body, ["params", "_meta", "io.modelcontextprotocol/protocolVersion"], modern)
+
+      tagged = [
+        {"mcp-session-id", "stray"},
+        {"mcp-method", "server/discover"},
+        {"mcp-protocol-version", modern}
+      ]
+
+      assert raw_request(opts, :post, current, tagged).status ==
+               if(versions == [modern], do: 200, else: 400)
+    end
+  end
 end

@@ -266,7 +266,7 @@ defmodule McpHouse.Server do
 
     case result do
       :timeout ->
-        json(conn, 500, %{
+        json(conn, rpc_status(profile, 500), %{
           jsonrpc: "2.0",
           id: id,
           error: %{code: -32_603, message: "Handler timed out", data: %{type: "handler_timeout"}}
@@ -281,9 +281,13 @@ defmodule McpHouse.Server do
         json(conn, 200, %{jsonrpc: "2.0", id: id, result: result})
 
       {:error, status, code, msg} ->
-        error(conn, id, status, code, msg)
+        error(conn, id, rpc_status(profile, status), code, msg)
     end
   end
+
+  # A handshake client interprets a transport 404 as session loss.
+  defp rpc_status(:handshake, _status), do: 200
+  defp rpc_status(:modern, status), do: status
 
   @doc "Milliseconds left in the current handler execution, or `:infinity`."
   def remaining_time(%Plug.Conn{assigns: assigns}),

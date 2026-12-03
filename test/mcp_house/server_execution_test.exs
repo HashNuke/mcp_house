@@ -68,6 +68,7 @@ defmodule McpHouse.ServerExecutionTest do
 
     for rev <- [@modern, @legacy] do
       conn = call(opts, rev)
+      assert conn.status == if(rev == @legacy, do: 200, else: 500)
 
       assert %{
                "id" => 42,
