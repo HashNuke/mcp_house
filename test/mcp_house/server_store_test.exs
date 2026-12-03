@@ -43,10 +43,10 @@ end
 
 defmodule McpHouse.Server.SharedStoreTest do
   use ExUnit.Case, async: true
-  use McpHouse.Server.SessionStore.Contract
-  alias McpHouse.Test.SQLiteStore
   @moduletag :python
   @moduletag :tmp_dir
+  use McpHouse.Server.SessionStore.Contract
+  alias McpHouse.Test.SQLiteStore
 
   setup %{tmp_dir: dir} do
     db = Path.join(dir, "sessions.db")
