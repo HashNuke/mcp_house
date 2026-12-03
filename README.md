@@ -1,20 +1,23 @@
-# `mcp_house` - MCP Server and Client library for Elixir
+# mcp_house – MCP servers and clients for Elixir
 
-Plug-based [Model Context Protocol](https://modelcontextprotocol.io) servers and
-clients for Elixir.
+[![CI](https://img.shields.io/github/actions/workflow/status/HashNuke/mcp_house/ci.yml?branch=main&label=CI)](https://github.com/HashNuke/mcp_house/actions/workflows/ci.yml)
+[![Elixir 1.17+](https://img.shields.io/badge/Elixir-1.17%2B-4B275F.svg)](https://github.com/HashNuke/mcp_house/blob/main/mix.exs)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/HashNuke/mcp_house/blob/main/LICENSE)
 
-McpHouse is meant to drop into any Plug application, including Phoenix,
-so a project can expose MCP servers and talk to MCP servers.
+Expose tools from your Phoenix or Plug app through the [Model Context Protocol](https://modelcontextprotocol.io),
+or call tools on other MCP servers from Elixir.
 
-> The Streamable HTTP server supports MCP revision `2026-07-28`. The client
-> supports revisions `2026-07-28` and `2025-11-25`.
+- [Serve tools](#serve-an-mcp-tool) from an existing router. Handlers receive validated arguments and the Plug connection, so they can use the identity your app has already authenticated.
+- [Call tools](#call-an-mcp-tool) over Streamable HTTP or [start a local server over stdio](#optional-stdio-transport). The client can also [read resources, fetch prompts, and request completions](#resources-prompts-and-completions).
+
+The server supports MCP revision `2026-07-28`. The client supports `2026-07-28` and `2025-11-25`.
 
 ## Installation
 
 ```elixir
 def deps do
   [
-    {:mcp_house, "~> 0.1.0"}
+    {:mcp_house, github: "HashNuke/mcp_house", branch: "main"}
   ]
 end
 ```
@@ -237,3 +240,15 @@ requests for user input. Return a map with `"action"` set to `"accept"`,
 The client sends a legacy response or continues a modern input round
 according to the negotiated revision. The host decides how to present the
 prompt to the user.
+
+## Development and releases
+
+With Git, Elixir, Hex, Erlang, and uv installed, run `bin/setup-tests` to fetch
+locked Mix dependencies and prepare the Python SDK used by the interoperability
+tests. Run `mix lint` and `mix test` for the default checks. To include the
+Python interoperability and server contract tests, run
+`mix test --include python --include python_server_contract`.
+
+Run `bin/bump-version patch`, `minor`, or `major` to update the package version
+in `mix.exs`. Review and commit the change, then run `bin/release` to create
+the local `vX.Y.Z` tag. Pushing the tag and publishing to Hex are separate steps.
