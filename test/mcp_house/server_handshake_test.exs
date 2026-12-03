@@ -165,8 +165,8 @@ defmodule McpHouse.ServerHandshakeTest do
     assert req(first, rpc("ping"), @newer, id).status == 404
   end
 
-  test "default mount serves both handshake revisions without session storage", %{raw: raw} do
-    opts = Server.init(Keyword.drop(raw, [:protocol_versions, :sessions]))
+  test "a mount can enable both handshake revisions without session storage", %{raw: raw} do
+    opts = Server.init(Keyword.delete(raw, :sessions))
 
     for rev <- [@newer, @older] do
       conn = req(opts, init_body(rev))
@@ -174,6 +174,14 @@ defmodule McpHouse.ServerHandshakeTest do
       assert result(conn)["protocolVersion"] == rev
       assert get_resp_header(conn, "mcp-session-id") == []
       assert %{"tools" => [_]} = result(req(opts, rpc("tools/list"), rev))
+    end
+  end
+
+  test "the default mount declines both legacy handshakes", %{raw: raw} do
+    opts = Server.init(Keyword.drop(raw, [:protocol_versions, :sessions]))
+
+    for rev <- [@newer, @older] do
+      assert req(opts, init_body(rev)).status == 400
     end
   end
 

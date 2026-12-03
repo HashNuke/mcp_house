@@ -7,7 +7,7 @@ defmodule McpHouse.Server.Handshake do
   @supported [@modern | @legacy]
 
   def configure(opts) do
-    versions = Keyword.get(opts, :protocol_versions, @supported)
+    versions = Keyword.get(opts, :protocol_versions, [@modern])
 
     unless is_list(versions) and versions != [] and
              Enum.all?(versions, &(&1 in @supported)) and versions == Enum.uniq(versions),

@@ -13,7 +13,7 @@ Turn functions in your Elixir app into tools that AI clients can call through th
 
 ## MCP protocol support
 
-The HTTP server enables all three revisions by default. Use `:protocol_versions` to restrict an individual mount.
+The HTTP server enables only `2026-07-28` by default. To accept either supported legacy revision, include it in the mount’s `:protocol_versions` list.
 
 | Protocol version | Server | Client | New features |
 | --- | :---: | :---: | --- |
@@ -116,14 +116,14 @@ again to open a new session.
 
 ### Handshake-era clients and session storage
 
-All three revisions work without session storage. During `initialize`, the
-server accepts an enabled handshake revision or offers the first enabled
-handshake revision (by default, `2025-11-25`).
+To keep serving all three revisions, set
+`protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"]` on the mount.
+During `initialize`, the server accepts an enabled handshake revision or offers
+the first handshake revision in the list. Session storage is optional.
 
-Set `:protocol_versions` to restrict a mount. For example, use
-`protocol_versions: ["2026-07-28"]` if an upstream access policy relies on
-the modern `Mcp-Method`, `Mcp-Name`, or `Mcp-Param-*` headers. The 2025
-handshakes carry the method and tool arguments in the JSON body.
+Legacy clients carry the method and tool arguments in the JSON body. If your
+upstream access policy relies on modern routing headers, keep the mount on
+`2026-07-28`.
 
 To bind handshake sessions to authenticated users, configure a session store.
 
@@ -134,6 +134,7 @@ end
 
 # Merge these options into the existing MCP mount options.
 [
+  protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"],
   sessions: [
     namespace: "public-catalog",
     principal: &MyApp.MCPIdentity.principal/1,
@@ -354,5 +355,7 @@ Python interoperability and server contract tests, run
 Run `scripts/verify-server` to exercise the mounted Plug against the pinned Python client and upstream JSON transport tests using ephemeral loopback listeners.
 
 Run `bin/bump-version patch`, `minor`, or `major` to update the package version
-in `mix.exs`. Review and commit the change, then run `bin/release` to create
+in `mix.exs`. Rename the `## Unreleased` heading in `CHANGELOG.md` to
+`## X.Y.Z - YYYY-MM-DD` and commit the release notes with the version change.
+Then run `bin/release` to create
 the local `vX.Y.Z` tag. Pushing the tag and publishing to Hex are separate steps.

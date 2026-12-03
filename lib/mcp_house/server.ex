@@ -1,8 +1,8 @@
 defmodule McpHouse.Server do
   @moduledoc """
   A Plug serving MCP tools over Streamable HTTP. By default it accepts
-  `2026-07-28` requests and the `2025-11-25` and `2025-06-18` handshake
-  profiles. Set `:protocol_versions` to restrict the accepted revisions. Set `:sessions` to
+  `2026-07-28` requests. To accept legacy handshakes, include `2025-11-25`
+  or `2025-06-18` in the mount's `:protocol_versions` list. Set `:sessions` to
   bind handshake sessions to authenticated principals through a
   `McpHouse.Server.SessionStore` implementation.
 
