@@ -148,4 +148,59 @@ defmodule McpHouse.ServerHandshakeTest do
     assert %{"tools" => [_]} = result(req(opts, rpc("tools/list"), @older))
     assert req(opts, :delete, @older).status == 405
   end
+
+  test "admitted work can finish after close or idle expiry", %{raw: raw, clock: clock} do
+    owner = self()
+    [tool] = raw[:tools]
+
+    tool = %{
+      tool
+      | handler: fn _, _ ->
+          send(owner, {:running, self()})
+
+          receive do
+            :finish -> {:ok, "done"}
+          after
+            2_000 -> {:error, "expired test"}
+          end
+        end
+    }
+
+    opts = Server.init(Keyword.put(raw, :tools, [tool]))
+
+    for action <- [:expire, :close] do
+      id = open(opts)
+      task = Task.async(fn -> req(opts, rpc("tools/call", %{"name" => "echo"}), @newer, id) end)
+      assert_receive {:running, worker}
+
+      if action == :expire,
+        do: :atomics.add(clock, 1, 50),
+        else: assert(req(opts, :delete, @newer, id).status == 204)
+
+      assert req(opts, rpc("ping"), @newer, id).status == 404
+      send(worker, :finish)
+      assert %{"isError" => false} = result(Task.await(task))
+      assert req(opts, rpc("ping"), @newer, id).status == 404
+    end
+  end
+
+  test "session observation and authentication provider failures", %{raw: raw, opts: opts} do
+    tag = make_ref()
+    :ok = :telemetry.attach(tag, [:mcp_house, :server, :session], &__MODULE__.observe/4, self())
+    on_exit(fn -> :telemetry.detach(tag) end)
+    open(opts)
+    assert_received {:session, %{count: 1}, %{operation: :open, outcome: :ok} = meta}
+    assert map_size(meta) == 2
+
+    broken =
+      Keyword.update!(raw, :sessions, &Keyword.put(&1, :principal, fn _ -> raise "private" end))
+
+    response = req(Server.init(broken), init_body(@newer))
+    assert response.status == 503
+    assert response.resp_body == ""
+    assert get_resp_header(response, "mcp-session-id") == []
+  end
+
+  def observe(_, measurements, metadata, owner),
+    do: send(owner, {:session, measurements, metadata})
 end
