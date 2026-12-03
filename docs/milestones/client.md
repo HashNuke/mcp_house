@@ -76,8 +76,9 @@ session termination via `Client.close/1`. The pinned Python peer exercises the
 full tool workflow and session termination in both response modes.
 [Lifecycle specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) · [Transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
-Stdio, the separate HTTP+SSE transport from 2024-11-05, and SSE stream
-resumption are follow-up work.
+The client now supports optional stdio and can resume 2025-11-25 SSE
+streams over Streamable HTTP. See the [usage guide](../../README.md) for the current APIs.
+The separate HTTP+SSE transport from 2024-11-05 is outside this milestone.
 
 ## Run the interoperability suite
 

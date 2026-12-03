@@ -4,6 +4,9 @@ This project is an Elixir library for building Model Context Protocol (MCP)
 servers and clients. Build it on top of Plug and keep integration simple for
 other Elixir applications, including Phoenix apps.
 
+Keep project milestones, labnotes, and internal design documents in
+`~/notes/mcp_house` in the shared notes repository.
+
 ## Development workflow
 
 Use test-driven development for every implementation or behavior change. Write an

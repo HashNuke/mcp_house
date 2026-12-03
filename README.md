@@ -62,3 +62,75 @@ Calls by name still work. If the server rejects a modern call with a header
 mismatch, McpHouse refreshes the tool definition and retries once when the
 headers change. See the [tool header milestone](docs/milestones/client-tool-headers.md)
 for the interoperability checks.
+
+## Resources, prompts, and completions
+
+The same client APIs work in plain Elixir and in a Phoenix context. List functions
+return one page. Pass the server's `nextCursor` back as `:cursor` for the
+next page.
+
+~~~elixir
+{:ok, %{"resources" => resources}} = Client.list_resources(client)
+{:ok, %{"contents" => contents}} = Client.read_resource(client, "note://weekly")
+{:ok, %{"prompts" => prompts}} = Client.list_prompts(client)
+{:ok, prompt} = Client.get_prompt(client, "greet", %{"name" => "Ada"})
+
+{:ok, completion} =
+  Client.complete(client, %{"type" => "ref/prompt", "name" => "greet"},
+    %{"name" => "name", "value" => "A"})
+~~~
+
+`Client.list_resource_templates/2` lists templated URIs. The client returns
+`{:error, {:unsupported_capability, capability}}` when the server does not
+advertise the required feature.
+
+## Optional stdio transport
+
+On Unix, add `{:erlexec, "~> 2.4", runtime: false}` to the host app to use
+stdio. The process manager starts when `connect_stdio/3` runs. For a Mix
+release that uses stdio, include `erlexec: :load` in its applications. The
+process manager needs a configured `SHELL` and builds a native executable.
+
+~~~elixir
+{:ok, local} = Client.connect_stdio("/path/to/python", ["server.py"])
+{:ok, listing} = Client.list_tools(local)
+:ok = Client.close(local)
+~~~
+
+The process calling `connect_stdio/3` owns the subprocess.
+
+## Protected HTTP endpoints
+
+Pass a bearer token string or a zero-arity token provider to
+`Client.connect(url, bearer_token: ...)`. Use a provider callable from other
+processes when starting asynchronous calls or subscriptions.
+
+`McpHouse.Client.OAuth.discover/2` discovers protected-resource and issuer
+metadata for a caller-selected issuer. `begin_authorization/2` builds a
+PKCE authorization URL for a supplied client ID and redirect URI.
+The host app presents the URL and sends the callback parameters to
+`exchange_code/2`. The host also owns token storage and can use `refresh/3`
+to obtain a replacement token. Discovery accepts resource metadata URLs on
+the MCP endpoint's origin and uses HTTPS for remote endpoints.
+
+## Progress, subscriptions, and elicitation
+
+Pass `on_progress: fn params -> ... end` to `call_tool/4`. Use
+`start_tool_call/4` when the caller needs to cancel a running request or
+continue other work. `await/2` collects its result and `cancel/1` stops it.
+On a resumable `2025-11-25` SSE response, the client resumes by event ID
+without resending the tool call.
+
+Use `Client.subscribe/4` for HTTP change events. Pass a filter such as
+`%{"toolsListChanged" => true}` and an event callback. The `:on_ready`
+callback receives the supported filter. Open one legacy listener per
+session and use `Client.cancel/1` to close it. Call `Client.await/2` to collect
+the terminal result. If legacy cleanup fails,
+close the HTTP session.
+
+Set `on_elicitation: fn params -> ... end` when connecting to handle server
+requests for user input. Return a map with `"action"` set to `"accept"`,
+`"decline"`, or `"cancel"`. Include `"content"` with accepted form values.
+The client sends a legacy response or continues a modern input round
+according to the negotiated revision. The host decides how to present the
+prompt to the user.

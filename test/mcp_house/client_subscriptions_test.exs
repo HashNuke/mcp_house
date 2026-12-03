@@ -66,6 +66,8 @@ defmodule McpHouse.ClientSubscriptionsTest do
   end
 
   test "modern subscriptions keep a timeout before acknowledgement" do
+    owner = self()
+
     url =
       endpoint(fn
         conn, %{"method" => "server/discover", "id" => id} ->
@@ -77,19 +79,25 @@ defmodule McpHouse.ClientSubscriptionsTest do
         conn, %{"method" => "subscriptions/listen"} ->
           conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
           {:ok, conn} = chunk(conn, ": ping\n\n")
+          send(owner, :headers_sent)
 
           receive do
             :stop -> conn
           after
-            500 -> conn
+            1_500 -> conn
           end
       end)
 
-    assert {:ok, client} = Client.connect(url, timeout: 100)
+    assert {:ok, client} = Client.connect(url)
 
     assert {:ok, subscription} =
-             Client.subscribe(client, %{"toolsListChanged" => true}, fn _event -> :ok end)
+             Client.subscribe(
+               %{client | timeout: 500},
+               %{"toolsListChanged" => true},
+               fn _event -> :ok end
+             )
 
+    assert_receive :headers_sent, 1_000
     assert {:error, :timeout} = Client.await(subscription)
   end
 
