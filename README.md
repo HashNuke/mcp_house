@@ -1,4 +1,4 @@
-# McpHouse
+# `MCP House` - MCP Server and Client library for Elixir
 
 Plug-based [Model Context Protocol](https://modelcontextprotocol.io) servers and
 clients for Elixir.
