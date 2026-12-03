@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MIX_ENV: test
+      MCP_PYTHON_SDK_PATH: ${{ github.workspace }}/vendor/mcp-python-sdk
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '28'
+          elixir-version: '1.19.5'
+
+      - run: mix deps.get --check-locked
+      - run: mix lint
+      - run: mix test
+
+      - name: Check out the Python MCP SDK v2.3.0
+        uses: actions/checkout@v7
+        with:
+          repository: modelcontextprotocol/python-sdk
+          ref: 2118f14f8a19bc158d8a1cf90af58d85d187f849
+          path: vendor/mcp-python-sdk
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: false
+
+      - name: Install Python SDK dependencies
+        run: uv sync --project "$MCP_PYTHON_SDK_PATH" --locked --no-dev --python 3.13
+
+      - name: Run Python interoperability tests
+        run: mix test --only python
