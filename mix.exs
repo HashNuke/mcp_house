@@ -41,7 +41,8 @@ defmodule McpHouse.MixProject do
   defp package do
     [
       licenses: ["MIT"],
-      links: %{"GitHub" => "https://github.com/HashNuke/mcp_house"}
+      links: %{"GitHub" => "https://github.com/HashNuke/mcp_house"},
+      authors: ["Akash Manohar John"]
     ]
   end
 end
