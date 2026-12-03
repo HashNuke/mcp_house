@@ -3,11 +3,14 @@ defmodule McpHouse.Client.NetworkPolicy do
 
   import Bitwise
 
+  @options [:resolver, :allow_endpoint, :allow_address, :allow_loopback_http, :cacerts]
+
   def targets(%URI{host: host}, nil), do: {:ok, [host], []}
 
   def targets(%URI{host: host} = endpoint, opts) when is_list(opts) do
     with :ok <- validate_opts(opts),
          :ok <- allow_scheme(endpoint, opts),
+         :ok <- allow_endpoint(endpoint, opts[:allow_endpoint]),
          {:ok, tls_opts} <- tls_opts(opts),
          {:ok, addresses} <- resolve(host, opts),
          true <- Enum.all?(addresses, &allowed?(&1, endpoint, opts)) do
@@ -22,10 +25,7 @@ defmodule McpHouse.Client.NetworkPolicy do
 
   defp validate_opts(opts) do
     if Keyword.keyword?(opts) and
-         match?(
-           {:ok, _},
-           Keyword.validate(opts, [:resolver, :allow_address, :allow_loopback_http, :cacerts])
-         ) do
+         match?({:ok, _}, Keyword.validate(opts, @options)) do
       :ok
     else
       {:error, :invalid_options}
@@ -37,6 +37,18 @@ defmodule McpHouse.Client.NetworkPolicy do
   defp allow_scheme(%URI{scheme: "http"}, opts) do
     if opts[:allow_loopback_http] == true, do: :ok, else: {:error, :https_required}
   end
+
+  defp allow_endpoint(_endpoint, nil), do: :ok
+
+  defp allow_endpoint(endpoint, policy) when is_function(policy, 1) do
+    if policy.(endpoint) == true, do: :ok, else: {:error, :endpoint_denied}
+  rescue
+    _error -> {:error, :endpoint_denied}
+  catch
+    _kind, _reason -> {:error, :endpoint_denied}
+  end
+
+  defp allow_endpoint(_endpoint, _policy), do: {:error, :invalid_options}
 
   defp tls_opts(opts) do
     case Keyword.get(opts, :cacerts) do

@@ -60,6 +60,23 @@ defmodule McpHouse.ClientNetworkPolicyTest do
     refute_received :read_bearer
   end
 
+  test "rejects a disallowed endpoint before resolution" do
+    owner = self()
+
+    policy = [
+      allow_endpoint: fn uri -> uri.host == "approved.invalid" end,
+      resolver: fn _host ->
+        send(owner, :resolved)
+        {:ok, [{127, 0, 0, 1}]}
+      end
+    ]
+
+    assert {:error, {:network_policy, :endpoint_denied}} =
+             Client.connect("https://disallowed.invalid/mcp", network_policy: policy)
+
+    refute_received :resolved
+  end
+
   test "terminates a resolver that outlives the request budget" do
     owner = self()
 
