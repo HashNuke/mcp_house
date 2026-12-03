@@ -1,0 +1,18 @@
+#!/bin/sh
+# From a clean checkout: fetch locked dependencies and run both live server gates.
+set -eu
+cd "$(dirname "$0")/.."
+sdk=${MCP_PYTHON_SDK_PATH:-"$PWD/vendor/mcp-python-sdk"}
+revision=2118f14f8a19bc158d8a1cf90af58d85d187f849
+if [ ! -e "$sdk" ]; then
+  git clone --depth 1 --branch v2.3.0 https://github.com/modelcontextprotocol/python-sdk.git "$sdk"
+fi
+if [ "$(git -C "$sdk" rev-parse HEAD)" != "$revision" ]; then
+  echo "Expected Python MCP SDK v2.3.0 ($revision) in $sdk" >&2
+  exit 1
+fi
+export MCP_PYTHON_SDK_PATH="$(cd "$sdk" && pwd)"
+export MIX_ENV=test
+mix deps.get --check-locked
+uv sync --project "$MCP_PYTHON_SDK_PATH" --locked --group dev --python 3.13
+exec mix test --include python --include python_server_contract test/mcp_house/server_python_test.exs

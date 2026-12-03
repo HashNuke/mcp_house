@@ -38,6 +38,12 @@ CASES = (
     "accept_missing_sse_ok_in_json_mode",
     "modern_tools_call_leaves_mis_shaped_name_and_arguments_to_dispatch",
     "modern_post_rejects_a_duplicated_routing_header",
+    "modern_tools_call_validates_mcp_param_headers_for_a_pair_only_envelope",
+    "modern_tools_call_rejects_missing_mcp_param_header_for_present_argument",
+    "modern_tools_call_rejects_orphan_mcp_param_header",
+    "modern_tools_call_rejects_a_duplicated_mcp_param_header",
+    "modern_post_with_an_oversized_integer_literal_is_parse_error_not_a_crash",
+    "modern_post_with_deeply_nested_body_is_parse_error_not_a_crash",
 )
 
 if __name__ == "__main__":

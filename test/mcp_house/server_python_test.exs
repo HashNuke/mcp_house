@@ -1,8 +1,6 @@
 defmodule McpHouse.ServerPythonTest do
   use ExUnit.Case, async: true
 
-  @moduletag :python
-
   defmodule Router do
     use Plug.Router
 
@@ -24,10 +22,21 @@ defmodule McpHouse.ServerPythonTest do
               "required" => ["text"]
             },
             handler: &__MODULE__.echo/2
+          },
+          %{
+            name: "search",
+            description: "Search the supplied region",
+            input_schema: %{
+              "type" => "object",
+              "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Region"}}
+            },
+            handler: &__MODULE__.search/2
           }
         ]
       ]
     )
+
+    def search(args, _conn), do: {:ok, args}
 
     def echo(%{"text" => text}, _conn), do: {:ok, text}
   end
@@ -42,10 +51,12 @@ defmodule McpHouse.ServerPythonTest do
     {:ok, sdk: sdk, url: "http://127.0.0.1:#{port}"}
   end
 
+  @tag :python
   test "Python discovers the mounted server and calls its echo tool", %{sdk: sdk, url: url} do
     run_python(sdk, "python_mcp_server_probe.py", [url <> "/mcp"])
   end
 
+  @tag :python_server_contract
   test "Python SDK server wire tests pass against the mounted Plug", %{sdk: sdk, url: url} do
     run_python(sdk, "python_mcp_server_contract.py", [sdk, url])
   end

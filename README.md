@@ -18,6 +18,70 @@ def deps do
 end
 ```
 
+## Serve an MCP tool
+
+`McpHouse.Server` serves stateless Streamable HTTP requests using MCP revision
+`2026-07-28`. The host supplies the listener and mounts the Plug at its chosen
+path. Define the tool once for either router.
+
+~~~elixir
+defmodule MyApp.MCP do
+  def options do
+    [
+      name: "MyApp",
+      version: "1.0",
+      tools: [
+        %{
+          name: "echo",
+          description: "Return the supplied text",
+          input_schema: %{
+            "type" => "object",
+            "properties" => %{"text" => %{"type" => "string"}},
+            "required" => ["text"]
+          },
+          handler: &__MODULE__.echo/2
+        }
+      ]
+    ]
+  end
+
+  def echo(%{"text" => text}, _conn), do: {:ok, text}
+end
+~~~
+
+In a plain Plug router, forward with the tool options.
+
+~~~elixir
+defmodule MyApp.Router do
+  use Plug.Router
+  plug :match
+  plug :dispatch
+  forward "/mcp", to: McpHouse.Server, init_opts: MyApp.MCP.options()
+end
+~~~
+
+In a Phoenix router, use the same options in the appropriate API scope.
+
+~~~elixir
+scope "/" do
+  pipe_through :api
+  forward "/mcp", McpHouse.Server, MyApp.MCP.options()
+end
+~~~
+
+Authenticate the request in the host pipeline before forwarding. Handlers
+receive the connection with its assigns and the schema-validated arguments.
+Return `{:ok, value}` or `{:error, user_facing_value}`, using UTF-8 text or
+a JSON object. An object appears as both `structuredContent` and JSON text.
+Browser callers require an exact origin in the Plug's `:allowed_origins` list.
+With `Plug.Parsers` upstream, configure the request body limit on that parser.
+The server caps bodies it reads directly at 1 MiB.
+
+From a clean checkout with Git, Elixir, Hex, Erlang and uv installed, run
+`scripts/verify-server`. It installs the locked dependencies, starts ephemeral
+loopback listeners, runs the v2.3.0 Python client and upstream JSON transport
+tests against the mounted Plug, and shuts down the listeners.
+
 ## Call an MCP tool
 
 Use the client from an Elixir application or a Phoenix context. Give it the

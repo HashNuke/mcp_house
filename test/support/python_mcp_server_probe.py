@@ -11,12 +11,15 @@ async def probe(url):
         assert client.session.initialize_result is None
         assert client.protocol_version == "2026-07-28"
         assert client.server_info.name == "reference echo"
-        echo, = (await client.list_tools()).tools
+        echo, search = (await client.list_tools()).tools
         assert echo.name == "echo"
         assert echo.input_schema["properties"]["text"]["type"] == "string"
         result = await client.call_tool("echo", {"text": "hello from Python"})
         assert not result.is_error
         assert [item.text for item in result.content] == ["hello from Python"]
+        result = await client.call_tool(search.name, {"region": "Tōkyō"})
+        assert not result.is_error
+        assert result.structured_content == {"region": "Tōkyō"}
 
 
 if __name__ == "__main__":

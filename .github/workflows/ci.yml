@@ -43,8 +43,8 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Install Python SDK dependencies
-        run: uv sync --project "$MCP_PYTHON_SDK_PATH" --locked --no-dev --python 3.13
+      - name: Verify the Plug with the reference client and upstream server wire tests
+        run: scripts/verify-server
 
       - name: Run Python interoperability tests
         run: mix test --only python
