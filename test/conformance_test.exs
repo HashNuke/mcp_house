@@ -11,10 +11,13 @@ defmodule McpHouse.ConformanceTest do
         {"legacy", "server", "tools-call-simple-text", "tools-call-simple-text", 1},
         {"modern", "server", "resources-read-binary", "resources-read-binary", 2},
         {"legacy", "server", "resources-read-binary", "resources-read-binary", 1},
+        {"modern", "server", "prompts-list", "prompts-list", 2},
+        {"legacy", "server", "prompts-list", "prompts-list", 1},
         {"modern", "server", "prompts-get-with-args", "prompts-get-with-args", 2},
         {"legacy", "server", "prompts-get-with-args", "prompts-get-with-args", 1},
         {"legacy", "client", "tools_call", "tool-add-numbers", 1}
       ] do
+    @tag scenario: scenario
     test "#{pin} #{role} passes #{scenario}" do
       {output, status} =
         System.cmd(

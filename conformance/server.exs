@@ -44,10 +44,12 @@ message = fn text -> %{role: "user", content: %{type: "text", text: text}} end
 prompts = [
   %{
     name: "test_simple_prompt",
+    description: "Return a simple prompt",
     handler: fn _, _ -> {:ok, [message.("This is a simple prompt for testing.")]} end
   },
   %{
     name: "test_prompt_with_arguments",
+    description: "Render the two supplied arguments",
     arguments: [%{name: "arg1", required: true}, %{name: "arg2", required: true}],
     handler: fn args, _ ->
       {:ok, [message.("Prompt with arguments: arg1='#{args["arg1"]}', arg2='#{args["arg2"]}'")]}
@@ -55,6 +57,7 @@ prompts = [
   },
   %{
     name: "test_prompt_with_embedded_resource",
+    description: "Include the supplied resource in the conversation",
     arguments: [%{name: "resourceUri", required: true}],
     handler: fn args, _ ->
       content = %{
@@ -75,6 +78,7 @@ prompts = [
   },
   %{
     name: "test_prompt_with_image",
+    description: "Render an image and a follow-up question",
     handler: fn _, _ ->
       {:ok,
        [
