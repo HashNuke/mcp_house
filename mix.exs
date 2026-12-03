@@ -12,7 +12,7 @@ defmodule McpHouse.MixProject do
       description: "Plug-based MCP (Model Context Protocol) servers and clients for Elixir.",
       package: package(),
       source_url: "https://github.com/HashNuke/mcp_house",
-      docs: [main: "readme", extras: ["README.md"]]
+      docs: [main: "readme", extras: ["README.md", "docs/http-authorization.md"]]
     ]
   end
 

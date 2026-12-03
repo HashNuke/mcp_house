@@ -353,6 +353,8 @@ The process calling `connect_stdio/3` owns the subprocess.
 
 ## Protected HTTP endpoints
 
+For a complete host integration, see the [HTTP authorization cookbook](docs/http-authorization.md).
+
 Pass a bearer token string or a zero-arity token provider to
 `Client.connect(url, bearer_token: ...)`. Use a provider callable from other
 processes when starting asynchronous calls or subscriptions.
