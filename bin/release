@@ -3,8 +3,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 commit=$(git rev-parse HEAD)
-if ! git diff --quiet "$commit" -- mix.exs README.md; then
-  echo "Commit mix.exs and README.md changes before running bin/release." >&2
+if [[ -f CHANGELOG.md ]] && grep -Eiq '^ {0,3}##[[:blank:]]+Unreleased([[:blank:]]+#+)?[[:space:]]*$' CHANGELOG.md; then
+  echo "Cannot release: CHANGELOG.md still contains '## Unreleased'. Rename it to '## X.Y.Z - YYYY-MM-DD' using the release version and date, commit the change, then rerun bin/release." >&2
+  exit 1
+fi
+if ! git cat-file -e "${commit}:CHANGELOG.md"; then
+  echo "Cannot release: commit CHANGELOG.md with the release notes, then rerun bin/release." >&2
+  exit 1
+fi
+if ! git diff --quiet "$commit" -- mix.exs README.md CHANGELOG.md; then
+  echo "Commit mix.exs, README.md, and CHANGELOG.md changes before running bin/release." >&2
   exit 1
 fi
 
