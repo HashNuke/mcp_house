@@ -1,6 +1,10 @@
 defmodule McpHouse.Client.Stdio do
   @moduledoc false
 
+  unless Code.ensure_loaded?(:exec) do
+    @compile {:no_warn_undefined, :exec}
+  end
+
   use GenServer
 
   def start(executable, arguments) do

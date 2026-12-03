@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- HTTP-only applications can compile McpHouse without warnings about the optional stdio dependency `erlexec`.
+
 ## 0.1.0 - 2026-12-03
 
 ### Added

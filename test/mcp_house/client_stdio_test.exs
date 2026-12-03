@@ -5,6 +5,25 @@ defmodule McpHouse.ClientStdioTest do
   alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
 
+  @tag :tmp_dir
+  test "compiles cleanly for a consumer without erlexec", %{tmp_dir: tmp_dir} do
+    # Compile in a fresh VM with only the required JSON dependency on its code path.
+    args = [
+      "-pa",
+      Path.dirname(to_string(:code.which(Jason))),
+      "--warnings-as-errors",
+      "-o",
+      tmp_dir,
+      Path.expand("../../lib/mcp_house/client/stdio.ex", __DIR__)
+    ]
+
+    {output, status} =
+      System.cmd("elixirc", args, stderr_to_stdout: true, env: [{"ERL_LIBS", nil}])
+
+    assert status == 0, output
+    refute output =~ ":exec.", output
+  end
+
   test "assembles split messages and keeps stderr out of the protocol" do
     script = """
     IFS= read -r request
