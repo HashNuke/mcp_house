@@ -8,13 +8,25 @@ defmodule McpHouse.Server.Transport do
   @body_limit 1_048_576
   @caps_key "io.modelcontextprotocol/clientCapabilities"
 
-  def read(conn, origins) do
+  def read(conn, origins, delete? \\ false) do
     cond do
-      not permitted_origin?(get_req_header(conn, "origin"), origins) -> reject(conn, 403)
-      conn.method != "POST" -> reject(put_resp_header(conn, "allow", "POST"), 405)
-      not json_type?(get_req_header(conn, "content-type")) -> reject(conn, 415)
-      not accepts_json?(get_req_header(conn, "accept")) -> reject(conn, 406)
-      true -> read_json(conn)
+      not permitted_origin?(get_req_header(conn, "origin"), origins) ->
+        reject(conn, 403)
+
+      conn.method == "DELETE" and delete? ->
+        {:delete, conn}
+
+      conn.method != "POST" ->
+        reject(put_resp_header(conn, "allow", if(delete?, do: "POST, DELETE", else: "POST")), 405)
+
+      not json_type?(get_req_header(conn, "content-type")) ->
+        reject(conn, 415)
+
+      not accepts_json?(get_req_header(conn, "accept")) ->
+        reject(conn, 406)
+
+      true ->
+        read_json(conn)
     end
   end
 

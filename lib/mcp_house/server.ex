@@ -43,6 +43,7 @@ defmodule McpHouse.Server do
   """
   @behaviour Plug
   import Plug.Conn
+  alias McpHouse.Server.Handshake
   alias McpHouse.Server.Headers
   alias McpHouse.Server.Transport
 
@@ -85,6 +86,7 @@ defmodule McpHouse.Server do
 
     %{
       info: %{name: Keyword.fetch!(opts, :name), version: Keyword.fetch!(opts, :version)},
+      protocol: Handshake.configure(opts),
       origins: Keyword.get(opts, :allowed_origins, []),
       tools: registry,
       visible?: Keyword.get(opts, :tool_visible?),
@@ -127,27 +129,58 @@ defmodule McpHouse.Server do
   """
   @impl true
   def call(conn, opts) do
-    case Transport.read(conn, opts.origins) do
-      {:ok, conn, body} -> serve(conn, opts, body)
-      {:sent, conn} -> conn
-      {:parse_error, conn} -> error(conn, nil, 400, -32_700, "Parse error")
+    case Transport.read(conn, opts.origins, opts.protocol.sessions != nil) do
+      {:ok, conn, body} ->
+        route(conn, opts, body)
+
+      {:delete, conn} ->
+        case Handshake.delete(conn, opts.protocol) do
+          {:ok, conn} -> empty(conn, 204)
+          {:error, status} -> empty(conn, status)
+        end
+
+      {:sent, conn} ->
+        conn
+
+      {:parse_error, conn} ->
+        error(conn, nil, 400, -32_700, "Parse error")
     end
   end
+
+  defp route(conn, opts, body) do
+    case Handshake.route(conn, body, opts.protocol) do
+      :modern ->
+        serve(conn, opts, body)
+
+      {:initialize, conn, id, rev} ->
+        json(conn, 200, %{
+          jsonrpc: "2.0",
+          id: id,
+          result: %{protocolVersion: rev, serverInfo: opts.info, capabilities: %{tools: %{}}}
+        })
+
+      {:handshake, conn, :accepted} ->
+        empty(conn, 202)
+
+      {:handshake, conn, {id, method, params}} ->
+        respond(conn, opts, id, method, params, :handshake)
+
+      {:error, 400} ->
+        error(conn, request_id(body), 400, -32_600, "Invalid MCP request")
+
+      {:error, status} ->
+        empty(conn, status)
+    end
+  end
+
+  defp request_id(%{"id" => id}) when is_binary(id) or is_integer(id), do: id
+  defp request_id(_), do: nil
+  defp empty(conn, status), do: conn |> send_resp(status, "") |> halt()
 
   defp serve(conn, opts, body) do
     case Transport.request(conn, body) do
       {:ok, id, method, params} ->
-        case dispatch(method, params, conn, opts) do
-          {:ok, result} ->
-            json(conn, 200, %{
-              jsonrpc: "2.0",
-              id: id,
-              result: Map.merge(result, %{resultType: "complete", _meta: %{@info => opts.info}})
-            })
-
-          {:error, status, code, msg} ->
-            error(conn, id, status, code, msg)
-        end
+        respond(conn, opts, id, method, params, :modern)
 
       {:sent, conn} ->
         conn
@@ -168,7 +201,24 @@ defmodule McpHouse.Server do
     end
   end
 
-  defp dispatch("server/discover", _, _, _),
+  defp respond(conn, opts, id, method, params, profile) do
+    case dispatch(method, params, conn, opts, profile) do
+      {:ok, result} ->
+        result =
+          if profile == :modern,
+            do: Map.merge(result, %{resultType: "complete", _meta: %{@info => opts.info}}),
+            else: result
+
+        json(conn, 200, %{jsonrpc: "2.0", id: id, result: result})
+
+      {:error, status, code, msg} ->
+        error(conn, id, status, code, msg)
+    end
+  end
+
+  defp dispatch("ping", _, _, _, :handshake), do: {:ok, %{}}
+
+  defp dispatch("server/discover", _, _, _, :modern),
     do:
       {:ok,
        %{
@@ -178,18 +228,22 @@ defmodule McpHouse.Server do
          cacheScope: "private"
        }}
 
-  defp dispatch("tools/list", _, conn, opts) do
+  defp dispatch("tools/list", _, conn, opts, profile) do
     tools = Enum.filter(opts.listing, &visible?(opts.visible?, &1.name, conn))
-    {:ok, %{tools: tools, ttlMs: 0, cacheScope: "private"}}
+
+    if profile == :modern,
+      do: {:ok, %{tools: tools, ttlMs: 0, cacheScope: "private"}},
+      else: {:ok, %{tools: tools}}
   end
 
-  defp dispatch("tools/call", %{"name" => name} = params, conn, opts) when is_binary(name) do
+  defp dispatch("tools/call", %{"name" => name} = params, conn, opts, profile)
+       when is_binary(name) do
     args = Map.get(params, "arguments", %{})
 
     with true <- is_map(args),
          {:ok, tool} <- Map.fetch(opts.tools, name),
          true <- visible?(opts.visible?, name, conn),
-         :ok <- Headers.validate(conn, tool.headers, args) do
+         :ok <- validate_headers(profile, conn, tool.headers, args) do
       case JSV.validate(args, tool.validator) do
         {:ok, _} -> invoke(tool.handler, args, conn)
         {:error, _} -> tool_result("Invalid tool arguments", true)
@@ -200,8 +254,11 @@ defmodule McpHouse.Server do
     end
   end
 
-  defp dispatch("tools/call", _, _, _), do: invalid_params()
-  defp dispatch(_, _, _, _), do: {:error, 404, -32_601, "Method not found"}
+  defp dispatch("tools/call", _, _, _, _), do: invalid_params()
+  defp dispatch(_, _, _, _, _), do: {:error, 404, -32_601, "Method not found"}
+
+  defp validate_headers(:modern, conn, headers, args), do: Headers.validate(conn, headers, args)
+  defp validate_headers(:handshake, _, _, _), do: :ok
 
   defp visible?(nil, _, _), do: true
   defp visible?(check, name, conn), do: check.(name, conn) === true

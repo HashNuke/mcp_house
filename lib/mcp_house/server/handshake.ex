@@ -1,0 +1,139 @@
+defmodule McpHouse.Server.Handshake do
+  @moduledoc false
+  import Plug.Conn
+  alias McpHouse.Server.{Headers, Sessions}
+  @modern "2026-07-28"
+  @legacy ["2025-11-25", "2025-06-18"]
+  def configure(opts) do
+    versions = Keyword.get(opts, :protocol_versions, [@modern])
+
+    unless is_list(versions) and versions != [] and
+             Enum.all?(versions, &(&1 in [@modern | @legacy])) and versions == Enum.uniq(versions),
+           do: raise(ArgumentError, "expected distinct supported protocol_versions")
+
+    sessions = Sessions.config(Keyword.get(opts, :sessions))
+    legacy = Enum.reject(versions, &(&1 == @modern))
+    if sessions && legacy == [], do: raise(ArgumentError, "sessions require a handshake revision")
+    %{modern: @modern in versions, versions: legacy, sessions: sessions}
+  end
+
+  def route(conn, body, config) do
+    select_profile(get_req_header(conn, "mcp-protocol-version"), conn, body, config)
+  end
+
+  defp select_profile([@modern], conn, _, %{modern: true}) do
+    if get_req_header(conn, "mcp-session-id") == [], do: :modern, else: {:error, 400}
+  end
+
+  defp select_profile([@modern], _, _, _), do: {:error, 400}
+  defp select_profile(_, _, _, %{versions: []}), do: :modern
+
+  defp select_profile(version, conn, body, config) do
+    cond do
+      Headers.duplicated?(conn) or length(get_req_header(conn, "mcp-session-id")) > 1 ->
+        {:error, 400}
+
+      modern_fields?(conn, body) ->
+        {:error, 400}
+
+      true ->
+        request(conn, body, version, config)
+    end
+  end
+
+  defp modern_fields?(conn, body) do
+    get_req_header(conn, "mcp-method") != [] or get_req_header(conn, "mcp-name") != [] or
+      modern_meta?(body)
+  end
+
+  defp modern_meta?(%{
+         "params" => %{"_meta" => %{"io.modelcontextprotocol/protocolVersion" => _}}
+       }),
+       do: true
+
+  defp modern_meta?(_), do: false
+
+  def delete(conn, config) do
+    with [rev] <- get_req_header(conn, "mcp-protocol-version"),
+         true <- rev in config.versions do
+      Sessions.run(config.sessions, :close, conn, rev)
+    else
+      _ -> {:error, 400}
+    end
+  end
+
+  defp request(
+         conn,
+         %{"jsonrpc" => "2.0", "id" => id, "method" => "initialize", "params" => params} = body,
+         header,
+         c
+       )
+       when (is_integer(id) or is_binary(id)) and not is_map_key(body, "result") and
+              not is_map_key(body, "error") do
+    with %{
+           "protocolVersion" => offer,
+           "clientInfo" => %{"name" => name, "version" => v},
+           "capabilities" => caps
+         }
+         when is_binary(offer) and is_binary(name) and is_binary(v) and is_map(caps) <- params,
+         true <- header in [[], [offer]],
+         [] <- get_req_header(conn, "mcp-session-id") do
+      revision = if offer in c.versions, do: offer, else: hd(c.versions)
+
+      with {:ok, conn} <- Sessions.run(c.sessions, :open, conn, revision),
+           do: {:initialize, conn, id, revision}
+    else
+      _ -> {:error, 400}
+    end
+  end
+
+  defp request(conn, body, [rev], config) do
+    with true <- rev in config.versions,
+         {:ok, action, message} <- classify(body),
+         {:ok, conn} <- Sessions.run(config.sessions, action, conn, rev) do
+      {:handshake, conn, message}
+    else
+      false -> {:error, 400}
+      error -> error
+    end
+  end
+
+  defp request(_, _, _, _), do: {:error, 400}
+
+  defp classify(%{"jsonrpc" => "2.0", "method" => method} = msg)
+       when is_binary(method) and method != "initialize" and not is_map_key(msg, "result") and
+              not is_map_key(msg, "error") do
+    params = Map.get(msg, "params", %{})
+
+    case {Map.fetch(msg, "id"), is_map(params)} do
+      {{:ok, id}, true} when is_binary(id) or is_integer(id) ->
+        {:ok, :request, {id, method, params}}
+
+      {:error, true} when method == "notifications/initialized" ->
+        {:ok, :initialized, :accepted}
+
+      {:error, true} ->
+        {:ok, :request, :accepted}
+
+      _ ->
+        {:error, 400}
+    end
+  end
+
+  defp classify(%{"jsonrpc" => "2.0", "id" => id} = msg)
+       when (is_binary(id) or is_integer(id)) and not is_map_key(msg, "method") do
+    case {Map.fetch(msg, "result"), Map.fetch(msg, "error")} do
+      {{:ok, result}, :error} when is_map(result) ->
+        {:ok, :request, :accepted}
+
+      {:error, {:ok, %{"code" => code, "message" => message}}}
+      when is_integer(code) and is_binary(message) ->
+        {:ok, :request, :accepted}
+
+      _ ->
+        {:error, 400}
+    end
+  end
+
+  defp classify(_), do: {:error, 400}
+end
