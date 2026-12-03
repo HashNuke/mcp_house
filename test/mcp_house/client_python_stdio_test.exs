@@ -44,6 +44,22 @@ defmodule McpHouse.ClientPythonStdioTest do
     end
   end
 
+  test "an oversized reference SDK tool response closes stdio" do
+    python = Path.join(System.get_env("MCP_PYTHON_SDK_PATH", @sdk), ".venv/bin/python")
+    script = Path.expand("../support/python_mcp_stdio.py", __DIR__)
+
+    assert {:ok, client} =
+             Client.connect_stdio(python, ["-B", script],
+               protocol_version: "2025-11-25",
+               limits: [response_bytes: 4096]
+             )
+
+    assert {:error, {:size_limit, :response_bytes}} =
+             Client.call_tool(client, "echo", %{"text" => String.duplicate("x", 8192)})
+
+    assert :ok = Client.close(client)
+  end
+
   @tag :tmp_dir
   test "modern stdio cancels the active round after elicitation", %{tmp_dir: directory} do
     python = Path.join(System.get_env("MCP_PYTHON_SDK_PATH", @sdk), ".venv/bin/python")

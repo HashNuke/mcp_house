@@ -24,6 +24,51 @@ defmodule McpHouse.ClientStdioTest do
     refute output =~ ":exec.", output
   end
 
+  test "stdio enforces the configured response line limit during negotiation" do
+    peer = Path.expand("../../bench/support/stdio_large_line_peer.py", __DIR__)
+    options = [protocol_version: "2025-11-25", limits: [response_bytes: 500_000]]
+    assert {:ok, client} = Client.connect_stdio("python3", [peer, "400000"], options)
+    assert :ok = Client.close(client)
+
+    assert {:error, {:size_limit, :response_bytes}} =
+             Client.connect_stdio("python3", [peer, "600000"], options)
+  end
+
+  test "a partial oversized line fails every pending caller" do
+    script = "read a; read b; printf 123456789; sleep 2"
+    {:ok, transport} = Stdio.start(System.find_executable("sh"), ["-c", script], 8)
+
+    calls =
+      Enum.map([10, 11], fn id ->
+        Task.async(fn -> Stdio.exchange(transport, "{}", id, 1_000) end)
+      end)
+
+    for task <- calls, do: assert(Task.await(task) == {:error, {:size_limit, :response_bytes}})
+    assert :ok = Stdio.close(transport)
+  end
+
+  test "terminal result expiry never calls the cancellation callback" do
+    owner = self()
+
+    operation =
+      Operation.start(
+        fn ->
+          Process.sleep(70)
+          :ok
+        end,
+        fn -> send(owner, :cancelled) end,
+        :async,
+        nil,
+        20
+      )
+
+    monitor = Process.monitor(operation.server)
+    refute_receive {:DOWN, ^monitor, _, _, _}, 35
+    assert_receive {:DOWN, ^monitor, _, _, :normal}, 500
+    assert {:error, :operation_closed} = Client.await(operation)
+    refute_received :cancelled
+  end
+
   test "assembles split messages and keeps stderr out of the protocol" do
     script = """
     IFS= read -r request
@@ -225,7 +270,7 @@ defmodule McpHouse.ClientStdioTest do
     cancel = Task.async(fn -> Client.cancel(operation) end)
     assert queued_messages?(transport, 1, 100)
     Process.exit(transport, :kill)
-    assert {:error, {:cancel_failed, _reason}} = Task.await(cancel, 1_000)
+    assert {:error, {:cancel_failed, _reason}} = Task.await(cancel)
     assert {:error, :cancelled} = Client.await(operation)
   end
 

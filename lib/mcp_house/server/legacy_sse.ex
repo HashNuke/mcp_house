@@ -20,7 +20,7 @@ defmodule McpHouse.Server.LegacySSE do
       true ->
         case Sessions.run(opts.protocol.sessions, :open, conn, @revision) do
           {:ok, opened} ->
-            stream(conn, opts.protocol.sessions, get_resp_header(opened, "mcp-session-id"))
+            stream(conn, opts, get_resp_header(opened, "mcp-session-id"))
 
           {:error, status} ->
             finish(conn, status)
@@ -28,7 +28,7 @@ defmodule McpHouse.Server.LegacySSE do
     end
   end
 
-  defp stream(conn, sessions, store_ids) do
+  defp stream(conn, opts, store_ids) do
     id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
     path = Path.join(["/", conn.request_path, "messages"])
@@ -47,26 +47,26 @@ defmodule McpHouse.Server.LegacySSE do
              conn,
              "event: endpoint\ndata: #{path}?session_id=#{id}\n\n"
            ) do
-        {:ok, conn} -> write_events(conn)
+        {:ok, conn} -> write_events(conn, opts.legacy_sse_keepalive)
         {:error, _} -> halt(conn)
       end
     after
       Registry.unregister(@registry, key)
-      Sessions.run(sessions, :close, with_session(conn, store_ids), @revision)
+      Sessions.run(opts.protocol.sessions, :close, with_session(conn, store_ids), @revision)
     end
   end
 
-  defp write_events(conn) do
+  defp write_events(conn, keepalive) do
     data =
       receive do
         {:legacy_reply, reply} ->
           ["event: message\ndata: ", Jason.encode_to_iodata!(reply), "\n\n"]
       after
-        5_000 -> ": keepalive\n\n"
+        keepalive -> ": keepalive\n\n"
       end
 
     case chunk(conn, data) do
-      {:ok, conn} -> write_events(conn)
+      {:ok, conn} -> write_events(conn, keepalive)
       {:error, _} -> halt(conn)
     end
   end

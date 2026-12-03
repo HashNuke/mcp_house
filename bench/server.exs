@@ -54,9 +54,7 @@ defmodule McpHouse.ServerBenchmark do
         elapsed = System.monotonic_time(:microsecond) - start
         sorted = Enum.sort(samples)
 
-        percentiles =
-          for p <- [50, 95, 99],
-              do: Float.round(Enum.at(sorted, div(@samples * p, 100) - 1) / 1_000, 2)
+        percentiles = percentiles(sorted)
 
         IO.puts(
           Enum.join(
@@ -66,6 +64,10 @@ defmodule McpHouse.ServerBenchmark do
         )
       end)
     end)
+  end
+
+  defp percentiles(sorted) do
+    for p <- [50, 95, 99], do: Float.round(Enum.at(sorted, div(@samples * p, 100) - 1) / 1_000, 2)
   end
 
   defp batch(config, revision, sid, concurrency, count) do

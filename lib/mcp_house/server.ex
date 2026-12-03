@@ -64,7 +64,16 @@ defmodule McpHouse.Server do
   handshakes, `:sessions` accepts a `:store` tuple `{module, ref}`, binary
   `:namespace`, a `:principal` function of one connection, and optional
   `:idle_timeout` and `:max_lifetime` durations in milliseconds. Use a stable
-  nonempty binary principal. `:handler_timeout` defaults to `:infinity`;
+  nonempty binary principal. Session adapter calls use `sessions: [store_timeout: ms, ...]`
+  (default 5,000 ms or `:infinity`) and return HTTP 503 on timeout. Finite-deadline workers
+  inherit Logger metadata. Use `:handler_context` with a list of `{capture_fun/0, restore_fun/1}`
+  pairs to pass application context from the request into handler and store workers.
+  The principal callback runs in the request process.
+  On the 2024-11-05 HTTP+SSE transport, `:legacy_sse_keepalive` sets the idle
+  write interval in positive milliseconds (default 5,000). A failed chunk write
+  releases the stream registration and session. The first write after a peer
+  closes can succeed, so detection usually takes up to about two intervals.
+  `:handler_timeout` defaults to `:infinity`;
   a positive millisecond value bounds dispatch, with a per-tool override.
 
   Supply `:name` and `:version`. Mount an ordered `:tools` list to serve tools. Each tool is a
@@ -124,6 +133,7 @@ defmodule McpHouse.Server do
       info: %{name: Keyword.fetch!(opts, :name), version: Keyword.fetch!(opts, :version)},
       protocol: Handshake.configure(opts),
       log: log_level!(Keyword.get(opts, :log, false)),
+      legacy_sse_keepalive: keepalive!(Keyword.get(opts, :legacy_sse_keepalive, 5_000)),
       handler_timeout: Execution.timeout!(Keyword.get(opts, :handler_timeout, :infinity)),
       origins: Keyword.get(opts, :allowed_origins, []),
       tools: registry,
@@ -131,6 +141,11 @@ defmodule McpHouse.Server do
       listing: Enum.map(tools, &descriptor/1)
     }
   end
+
+  defp keepalive!(ms) when is_integer(ms) and ms in 1..4_294_967_295, do: ms
+
+  defp keepalive!(_),
+    do: raise(ArgumentError, "legacy_sse_keepalive must be positive milliseconds")
 
   defp log_level!(level) when level in [false, :debug], do: level
   defp log_level!(_), do: raise(ArgumentError, "log must be false or :debug")
@@ -322,7 +337,7 @@ defmodule McpHouse.Server do
     timeout = timeout_for(method, params, opts)
 
     result =
-      Execution.run(conn, timeout, operation(method), fn context ->
+      Execution.run(conn, timeout, operation(method), opts.protocol.handler_context, fn context ->
         dispatch(method, params, context, opts, profile)
       end)
 

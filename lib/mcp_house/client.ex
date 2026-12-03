@@ -109,7 +109,9 @@ defmodule McpHouse.Client do
   Pass a `:limits` keyword list to tune `:setup_timeout`, `:cleanup_timeout`,
   `:dns_timeout`, `:connect_timeout`, `:stream_handshake_timeout`,
   `:stream_idle_timeout`, `:request_bytes`, `:response_bytes`, `:sse_frame_bytes`,
-  and `:sse_stream_bytes`. Setup defaults to the operation timeout, cleanup
+  `:sse_stream_bytes`, and `:keepalive_timeout`. Each client retains up to eight
+  idle HTTP connections per origin for 2,000 ms by default. `close/1` releases
+  idle connections. Setup defaults to the operation timeout, cleanup
   to at most 5 seconds, and open subscription idle time to 60 seconds. Body
   limits default to 8 MiB per request, 16 MiB per response, 1 MiB per SSE frame,
   and 32 MiB across an SSE stream and its resumptions. Optional DNS, TCP/TLS
@@ -209,10 +211,16 @@ defmodule McpHouse.Client do
   Pass an executable path or an executable name on PATH and its arguments
   as a list of strings. The optional `:erlexec` dependency enables this
   transport. The result is `{:ok, client}` after protocol negotiation.
+  Incoming lines are limited to 16 MiB including JSON framing and excluding the newline.
+  Set `limits: [response_bytes: bytes]` to change this cap. Overflow closes the child
+  and returns `{:error, {:size_limit, :response_bytes}}` to pending requests.
   See `connect/2` for protocol selection and timeout options.
 
       iex> McpHouse.Client.connect_stdio("")
       {:error, :stdio_executable_not_found}
+
+      iex> McpHouse.Client.connect_stdio(System.find_executable("elixir"), [], limits: [response_bytes: 0])
+      {:error, :invalid_limits}
   """
   def connect_stdio(executable, arguments \\ [], opts \\ [])
       when is_binary(executable) and is_list(arguments) do
@@ -223,8 +231,10 @@ defmodule McpHouse.Client do
   end
 
   defp start_stdio(path, arguments, opts) do
-    with {:ok, transport} <- Stdio.start(path, arguments) do
-      client = new_client({:stdio, transport}, opts)
+    with {:ok, limits} <-
+           Limits.new(Keyword.get(opts, :limits, []), Keyword.get(opts, :timeout, 30_000)),
+         {:ok, transport} <- Stdio.start(path, arguments, limits.response_bytes) do
+      client = %{new_client({:stdio, transport}, opts) | limits: limits}
 
       with {:ok, client} <- connect_revision(client, Keyword.get(opts, :protocol_version, :auto)),
            :ok <- install_stdio_handler(client, transport) do
@@ -505,7 +515,9 @@ defmodule McpHouse.Client do
   handshake and a unary `:on_notification` callback to receive notifications.
   A returned handle means the operation started. If the peer declines the GET,
   `await/2` returns `{:error, {:http, 405}}` and other session requests can
-  continue. Use `cancel/1` to stop listening before closing the session.
+  continue. Set `:result_ttl` as described in `start_tool_call/4` to tune terminal
+  result retention. Invalid TTLs return `{:error, :invalid_stream_options}`.
+  Use `cancel/1` to stop listening before closing the session.
 
       iex> client = %McpHouse.Client{endpoint: URI.parse("https://example.com/mcp"),
       ...>   protocol_version: "2026-07-28", timeout: 1000, client_info: %{}}
@@ -517,12 +529,13 @@ defmodule McpHouse.Client do
   def open_session_stream(%__MODULE__{endpoint: %URI{}, protocol_version: rev} = client, opts)
       when rev in @http_handshakes do
     with true <- Keyword.keyword?(opts),
-         {:ok, opts} <- Keyword.validate(opts, [:on_ready, :on_notification]),
+         {:ok, opts} <- Keyword.validate(opts, [:on_ready, :on_notification, :result_ttl]),
          true <- is_nil(opts[:on_ready]) or is_function(opts[:on_ready], 0),
-         true <- is_nil(opts[:on_notification]) or is_function(opts[:on_notification], 1) do
+         true <- is_nil(opts[:on_notification]) or is_function(opts[:on_notification], 1),
+         {:ok, ttl} <- result_ttl(opts) do
       client = with_deadline(client, Limits.setup_timeout(client.limits, client.timeout))
       run = fn -> session_get(client, opts[:on_notification], opts[:on_ready]) end
-      start_listener(client, fn _continue? -> {:ok, run, nil} end)
+      start_listener(client, ttl, fn _continue? -> {:ok, run, nil} end)
     else
       _ -> {:error, :invalid_stream_options}
     end
@@ -544,17 +557,26 @@ defmodule McpHouse.Client do
   Open one subscription per session on revision `2025-11-25`. When its GET stream
   disconnects, the listener reopens it with the latest event ID if available.
   Recovery honors the stream idle deadline and runs the header and admission
-  callbacks again. The ready callback runs once.
+  callbacks again. The ready callback runs once. `:result_ttl` has the same meaning as in
+  `start_tool_call/4`. Invalid TTLs return `{:error, :invalid_stream_options}`.
   """
   def subscribe(%__MODULE__{endpoint: %URI{}} = client, filter, on_event, opts \\ [])
       when is_map(filter) and is_function(on_event, 1) do
-    with {:ok, filter} <- Subscription.supported(filter, client.capabilities) do
+    with {:ok, filter} <- Subscription.supported(filter, client.capabilities),
+         {:ok, ttl} <- result_ttl(opts) do
       client = with_deadline(client, Limits.setup_timeout(client.limits, client.timeout))
-      start_subscription(client, filter, on_event, Keyword.get(opts, :on_ready))
+
+      start_subscription(
+        client,
+        filter,
+        on_event,
+        Keyword.get(opts, :on_ready),
+        ttl
+      )
     end
   end
 
-  defp start_subscription(%{protocol_version: @revision} = client, filter, on_event, ready) do
+  defp start_subscription(%{protocol_version: @revision} = client, filter, on_event, ready, ttl) do
     id = System.unique_integer([:positive])
 
     handler = &Subscription.modern_event(&1, &2, id, on_event, ready)
@@ -576,7 +598,10 @@ defmodule McpHouse.Client do
             error -> error
           end
         end,
-        fn -> :ok end
+        fn -> :ok end,
+        :async,
+        nil,
+        ttl
       )
 
     {:ok, operation}
@@ -586,18 +611,23 @@ defmodule McpHouse.Client do
          %{protocol_version: rev} = client,
          filter,
          on_event,
-         ready
+         ready,
+         ttl
        )
        when rev in @handshakes do
     uris = filter["resourceSubscriptions"] || []
 
-    start_listener(client, &setup_legacy_subscription(client, filter, on_event, ready, uris, &1))
+    start_listener(
+      client,
+      ttl,
+      &setup_legacy_subscription(client, filter, on_event, ready, uris, &1)
+    )
   end
 
-  defp start_listener(client, setup) do
+  defp start_listener(client, ttl, setup) do
     key = {client.endpoint, client.session_id || client.connection_ref}
     acquire = fn -> lease_legacy_subscription(key) end
-    {:ok, Operation.start_setup(acquire, setup)}
+    {:ok, Operation.start_setup(acquire, setup, ttl)}
   end
 
   defp setup_legacy_subscription(client, filter, on_event, ready, uris, continue?) do
@@ -695,8 +725,18 @@ defmodule McpHouse.Client do
   Accepts the same tool, arguments and options as `call_tool/4`. Use
   `await/2` to collect the result or `cancel/1` to stop the operation.
   Callbacks and bearer token providers must work from another process.
+  Set `:result_ttl` to a nonnegative millisecond count (default 60,000) or
+  `:infinity` to retain the result until collection or owner exit. An invalid
+  TTL gives `{:error, :invalid_result_ttl}` from `await/2` before any wire request.
   """
   def start_tool_call(%__MODULE__{} = client, tool, arguments, opts \\ []) do
+    case result_ttl(opts) do
+      {:ok, ttl} -> start_tool_call(client, tool, arguments, opts, ttl)
+      {:error, _} -> Operation.start(fn -> {:error, :invalid_result_ttl} end, fn -> :ok end)
+    end
+  end
+
+  defp start_tool_call(client, tool, arguments, opts, ttl) do
     submission = new_submission(client, opts)
 
     client = %{
@@ -714,8 +754,16 @@ defmodule McpHouse.Client do
       end,
       &cancel_attempt(client, &1),
       dispatch_order,
-      cancellation_result(submission)
+      cancellation_result(submission),
+      ttl
     )
+  end
+
+  defp result_ttl(opts) do
+    case Keyword.get(opts, :result_ttl, 60_000) do
+      ttl when ttl == :infinity or (is_integer(ttl) and ttl >= 0) -> {:ok, ttl}
+      _ -> {:error, :invalid_stream_options}
+    end
   end
 
   defp new_wire_attempt(%{protocol_version: rev, endpoint: %URI{}}) when rev in @handshakes,
@@ -731,7 +779,13 @@ defmodule McpHouse.Client do
   end
 
   defp cancel_attempt(_client, nil), do: :ok
-  defp cancel_attempt(client, id), do: notify_cancelled(%{client | request_id: id})
+
+  defp cancel_attempt(client, id) do
+    case notify_cancelled(%{client | request_id: id}) do
+      :ok when not is_nil(client.wire_attempt) -> :legacy_cancel_sent
+      outcome -> outcome
+    end
+  end
 
   defp cancellation_result(nil), do: nil
 
@@ -748,7 +802,8 @@ defmodule McpHouse.Client do
 
   The wait defaults to 5,000 milliseconds. You can pass `:infinity` to
   wait until the operation finishes. A wait timeout returns
-  `{:error, :await_timeout}` and leaves the operation running.
+  `{:error, :await_timeout}` and leaves the operation running. After result expiry,
+  awaiting returns `{:error, :operation_closed}`.
   """
   defdelegate await(operation, timeout \\ 5_000), to: Operation
 
@@ -756,6 +811,8 @@ defmodule McpHouse.Client do
   Stops an operation and releases its stream. Returns `:ok` or a cleanup
   error. Use `await/2` to collect the terminal tool or subscription result.
   An operation that completed before cancellation retains its result.
+  When a legacy HTTP peer answers a local cancellation with RPC code `-32800`,
+  `await/2` reports cancellation. Other correlated replies retain their result.
   """
   defdelegate cancel(operation), to: Operation
 
@@ -881,8 +938,14 @@ defmodule McpHouse.Client do
   the cleanup provider must authorize the HTTP DELETE.
   """
   def close(%__MODULE__{endpoint: {:stdio, transport}}), do: Stdio.close(transport)
-  def close(%__MODULE__{legacy_stream: stream}) when is_pid(stream), do: LegacySSE.close(stream)
-  def close(%__MODULE__{session_id: nil}), do: :ok
+
+  def close(%__MODULE__{legacy_stream: stream} = client) when is_pid(stream) do
+    LegacySSE.close(stream)
+  after
+    HTTP.Pool.purge(client.connection_ref, cleanup_client(client).deadline)
+  end
+
+  def close(%__MODULE__{session_id: nil, connection_ref: nil}), do: :ok
 
   def close(%__MODULE__{} = client), do: close(client, [])
 
@@ -905,7 +968,14 @@ defmodule McpHouse.Client do
          true <-
            not Keyword.has_key?(opts, :timeout) or
              (is_integer(opts[:timeout]) and opts[:timeout] > 0) do
-      retire_session(client, opts)
+      client = cleanup_client(client)
+      client = %{client | deadline: Deadline.cap(client.deadline, opts[:timeout])}
+
+      try do
+        retire_session(client, opts)
+      after
+        HTTP.Pool.purge(client.connection_ref, client.deadline)
+      end
     else
       _ -> {:error, :invalid_cleanup_options}
     end
@@ -916,9 +986,6 @@ defmodule McpHouse.Client do
   defp retire_session(%{session_id: nil}, _opts), do: :ok
 
   defp retire_session(client, opts) do
-    client = cleanup_client(client)
-    client = %{client | deadline: Deadline.cap(client.deadline, opts[:timeout])}
-
     context =
       if Keyword.has_key?(opts, :context), do: %{cleanup_context: opts[:context]}, else: %{}
 
@@ -1293,6 +1360,7 @@ defmodule McpHouse.Client do
     purpose = purpose || purpose(method, rpc_method)
 
     opts = [
+      connection_ref: client.connection_ref,
       deadline: client.deadline,
       limits: client.limits,
       authorize: fn context, wire, deadline ->

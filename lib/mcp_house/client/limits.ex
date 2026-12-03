@@ -7,6 +7,7 @@ defmodule McpHouse.Client.Limits do
             sse_stream_bytes: 33_554_432,
             setup_timeout: nil,
             cleanup_timeout: nil,
+            keepalive_timeout: 2_000,
             dns_timeout: nil,
             connect_timeout: nil,
             stream_handshake_timeout: nil,

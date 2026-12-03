@@ -7,9 +7,9 @@ defmodule McpHouse.Client.Stdio do
 
   use GenServer
 
-  def start(executable, arguments) do
+  def start(executable, arguments, limit \\ 16_777_216) do
     case Application.ensure_all_started(:erlexec) do
-      {:ok, _apps} -> GenServer.start(__MODULE__, {self(), executable, arguments})
+      {:ok, _apps} -> GenServer.start(__MODULE__, {self(), executable, arguments, limit})
       {:error, reason} -> {:error, {:stdio_start, reason}}
     end
   end
@@ -80,7 +80,7 @@ defmodule McpHouse.Client.Stdio do
   end
 
   @impl true
-  def init({owner, executable, arguments}) do
+  def init({owner, executable, arguments, limit}) do
     Process.flag(:trap_exit, true)
     options = [:stdin, :stdout, :kill_group, {:group, 0}, {:kill_timeout, 1}]
 
@@ -91,7 +91,9 @@ defmodule McpHouse.Client.Stdio do
            child: child,
            os_pid: os_pid,
            owner: Process.monitor(owner),
-           buffer: "",
+           buffer: [],
+           bytes: 0,
+           limit: limit,
            pending: %{},
            request_handler: nil,
            batches: false,
@@ -134,9 +136,7 @@ defmodule McpHouse.Client.Stdio do
 
   @impl true
   def handle_info({:stdout, os_pid, data}, %{os_pid: os_pid} = state) do
-    {buffer, lines} = List.pop_at(:binary.split(state.buffer <> data, "\n", [:global]), -1)
-    state = Enum.reduce(lines, state, &deliver/2)
-    {:noreply, %{state | buffer: buffer}}
+    consume(:binary.split(data, "\n", [:global]), state)
   end
 
   def handle_info({:EXIT, child, status}, %{child: child} = state) do
@@ -169,6 +169,21 @@ defmodule McpHouse.Client.Stdio do
     Enum.each(Map.values(state.response_workers), &Process.exit(&1, :kill))
     if state.child, do: shutdown(state.child)
     :ok
+  end
+
+  defp consume([part | _], state) when byte_size(part) + state.bytes > state.limit do
+    pending = finish_pending(state.pending, {:error, {:size_limit, :response_bytes}})
+    {:stop, :normal, %{state | pending: pending}}
+  end
+
+  defp consume([""], state), do: {:noreply, state}
+
+  defp consume([part], state),
+    do: {:noreply, %{state | buffer: [part | state.buffer], bytes: state.bytes + byte_size(part)}}
+
+  defp consume([part | rest], state) do
+    line = state.buffer |> Enum.reverse([part]) |> IO.iodata_to_binary()
+    consume(rest, deliver(line, %{state | buffer: [], bytes: 0}))
   end
 
   defp shutdown(child) do

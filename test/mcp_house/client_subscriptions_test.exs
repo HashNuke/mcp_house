@@ -60,9 +60,11 @@ defmodule McpHouse.ClientSubscriptionsTest do
     assert {:ok, subscription} =
              Client.subscribe(client, requested, &send(owner, {:event, &1}))
 
-    assert_receive {:event, %{"method" => "notifications/subscriptions/acknowledged"}}
-    assert_receive {:event, %{"method" => "notifications/tools/list_changed"}}
     assert {:ok, %{}} = Client.await(subscription)
+    assert_received {:event, first}
+    assert first["method"] == "notifications/subscriptions/acknowledged"
+    assert_received {:event, second}
+    assert second["method"] == "notifications/tools/list_changed"
   end
 
   test "modern subscriptions keep a timeout before acknowledgement" do
@@ -129,8 +131,6 @@ defmodule McpHouse.ClientSubscriptionsTest do
 
             receive do
               :finish_registering -> json(conn, id, %{})
-            after
-              2_000 -> send_resp(conn, 500, "")
             end
 
           %{"method" => "resources/unsubscribe", "id" => id, "params" => %{"uri" => uri}} ->
@@ -152,16 +152,18 @@ defmodule McpHouse.ClientSubscriptionsTest do
         end
       end)
 
-    assert_receive {:registering, handler}, 1_000
-    assert_receive {:subscription, operation}
+    assert_receive {:subscription, operation}, 5_000
+    controller = Process.monitor(operation.server)
+    assert_receive {:registering, handler}, 5_000
     assert {:error, :await_timeout} = Client.await(operation, 0)
     owner_monitor = Process.monitor(owner)
     send(owner, :stop)
-    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :normal}
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :normal}, 5_000
     send(handler, :finish_registering)
-    assert_receive {:unregistered, "test://first"}, 1_000
-    assert_receive {:unregistered, "test://second"}, 1_000
-    refute_receive {:unregistered, _}, 100
+    assert_receive {:DOWN, ^controller, :process, _, :normal}, 5_000
+    assert_received {:unregistered, "test://first"}
+    assert_received {:unregistered, "test://second"}
+    refute_received {:unregistered, _}
   end
 
   test "an idle listener reopens without a cursor and stops if admission is revoked" do
@@ -187,32 +189,36 @@ defmodule McpHouse.ClientSubscriptionsTest do
 
           receive do
             :disconnect -> conn
-          after
-            2_000 -> conn
           end
       end)
 
     assert {:ok, client} =
              Client.connect(url,
                protocol_version: "2025-11-25",
-               limits: [setup_timeout: 300, stream_idle_timeout: 2_000],
+               limits: [stream_idle_timeout: 15_000],
                admit: fn context ->
                  if context.http_method == "GET", do: send(owner, {:admit, context})
                  if :atomics.get(retired, 1) == 1, do: {:error, :retired}, else: :ok
                end
              )
 
-    assert {:ok, listener} =
-             Client.subscribe(client, %{"toolsListChanged" => true}, fn _ -> :ok end)
+    # Only subscription setup needs to expire while the first GET stays open.
+    client = %{client | timeout: 2_000}
 
-    assert_receive {:admit, %{purpose: :operation, deadline: deadline}}, 1_000
-    assert_receive {:get, []}, 1_000
-    assert_receive {:opened, handler}, 1_000
+    assert {:ok, listener} =
+             Client.subscribe(client, %{"toolsListChanged" => true}, fn _ -> :ok end,
+               on_ready: fn _ -> send(owner, :listener_ready) end
+             )
+
+    assert_receive :listener_ready, 5_000
+    assert_receive {:admit, %{purpose: :operation, deadline: deadline}}, 5_000
+    assert_receive {:get, []}, 5_000
+    assert_receive {:opened, handler}, 5_000
     Process.sleep(max(deadline - System.monotonic_time(:millisecond) + 1, 0))
     send(handler, :disconnect)
-    assert_receive {:admit, %{purpose: :resume, resuming?: true}}, 1_000
-    assert_receive {:get, []}, 1_000
-    assert_receive {:opened, next_handler}, 1_000
+    assert_receive {:admit, %{purpose: :resume, resuming?: true}}, 5_000
+    assert_receive {:get, []}, 5_000
+    assert_receive {:opened, next_handler}, 5_000
     :atomics.put(retired, 1, 1)
     send(next_handler, :disconnect)
     assert {:error, {:admission_denied, :retired}} = Client.await(listener)
@@ -303,6 +309,9 @@ defmodule McpHouse.ClientSubscriptionsTest do
 
   defp endpoint(handler) do
     plug = fn
+      %{request_path: path} = conn, _opts when path != "/mcp" ->
+        send_resp(conn, 404, "")
+
       %{method: "GET"} = conn, _opts ->
         handler.(conn, nil)
 

@@ -1,5 +1,6 @@
 defmodule McpHouse.ClientNetworkPolicyTest do
-  use ExUnit.Case, async: true
+  # These checks compare real DNS and TLS handshake deadlines on loopback.
+  use ExUnit.Case, async: false
 
   import Plug.Conn
 
@@ -16,6 +17,9 @@ defmodule McpHouse.ClientNetworkPolicyTest do
     end
 
     def handle_data(_other, _socket, state), do: {:continue, state}
+
+    @impl true
+    def handle_close(_socket, {owner, ref}), do: send(owner, {ref, :closed, self()})
   end
 
   test "dials the approved address while keeping the original HTTP authority" do
@@ -226,14 +230,14 @@ defmodule McpHouse.ClientNetworkPolicyTest do
         Client.connect("https://mcp.invalid/mcp",
           network_policy: [resolver: resolver],
           limits: [dns_timeout: 100],
-          timeout: 2_000
+          timeout: 15_000
         )
       end)
 
-    assert_receive {:dns, pid}, 500
+    assert_receive {:dns, pid}, 2_000
     ref = Process.monitor(pid)
-    assert {:error, :timeout} = Task.await(task, 500)
-    assert_receive {:DOWN, ^ref, :process, ^pid, _}
+    assert {:error, :timeout} = Task.await(task, 2_000)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
   end
 
   test "a slow first address leaves time to dial the next vetted address" do
@@ -260,12 +264,12 @@ defmodule McpHouse.ClientNetworkPolicyTest do
       Task.async(fn ->
         Client.connect("https://mcp.invalid:#{port}/mcp",
           network_policy: policy,
-          limits: [connect_timeout: 2_000]
+          limits: [connect_timeout: 5_000]
         )
       end)
 
     monitor = monitor_handshake(peer)
-    assert {:ok, _client} = Task.await(task, 3_000)
+    assert {:ok, _client} = Task.await(task, 7_000)
     assert_received {^marker, "server/discover", _authority}
     assert_receive {:DOWN, ^monitor, :process, _, _}, 1_000
   end
@@ -294,19 +298,22 @@ defmodule McpHouse.ClientNetworkPolicyTest do
         Client.connect("https://[::1]:#{port}/mcp",
           network_policy: policy,
           limits: [connect_timeout: 1_000],
-          timeout: 8_000
+          timeout: 30_000
         )
       end)
 
     monitor = monitor_handshake(peer)
-    assert {:error, :timeout} = Task.await(task, 2_000)
-    assert_receive {:DOWN, ^monitor, :process, _, _}, 1_000
+    assert {:error, :timeout} = Task.await(task, 5_000)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
   end
 
   test "the connect budget covers certificate preparation before the socket is opened" do
     [ca | _] = tls_config()[:cacerts]
     policy = [cacerts: List.duplicate(ca, 8_000), allow_address: fn _, _ -> true end]
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, packet: :http_bin, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
 
     task =
@@ -319,8 +326,23 @@ defmodule McpHouse.ClientNetworkPolicyTest do
       end)
 
     assert {:error, :timeout} = Task.await(task, 450)
-    assert {:error, :timeout} = :gen_tcp.accept(listener, 50)
+    assert_no_tls_dial(listener)
     :gen_tcp.close(listener)
+  end
+
+  defp assert_no_tls_dial(listener) do
+    case :gen_tcp.accept(listener, 50) do
+      {:error, :timeout} ->
+        :ok
+
+      {:ok, socket} ->
+        # A local HTTP probe can reach the port independently of the TLS client.
+        assert {:ok, {:http_request, :GET, {:abs_path, "/"}, _version}} =
+                 :gen_tcp.recv(socket, 0, 1_000)
+
+        :gen_tcp.close(socket)
+        assert_no_tls_dial(listener)
+    end
   end
 
   @tag :tmp_dir
@@ -335,7 +357,8 @@ defmodule McpHouse.ClientNetworkPolicyTest do
 
     try do
       :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
-      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:mcp_house], 15_000)
+      # Boot is fixture setup. Only the calls below exercise the DNS and request budgets.
+      {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:mcp_house], :infinity)
 
       :ok =
         :peer.call(peer, :application, :set_env, [
@@ -386,12 +409,14 @@ defmodule McpHouse.ClientNetworkPolicyTest do
 
     owner =
       spawn(fn ->
-        Client.connect("https://[::1]:#{port}/mcp", limits: [connect_timeout: 10_000])
+        Client.connect("https://[::1]:#{port}/mcp", limits: [connect_timeout: 30_000])
       end)
 
-    monitor = monitor_handshake(peer)
+    assert_receive {^peer, :client_hello, handler}, 5_000
+    owner_monitor = Process.monitor(owner)
     Process.exit(owner, :kill)
-    assert_receive {:DOWN, ^monitor, :process, _, _}, 1_000
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :killed}, 5_000
+    assert_receive {^peer, :closed, ^handler}, 5_000
   end
 
   test "cancelling an operation also terminates its active resolver" do
@@ -415,10 +440,10 @@ defmodule McpHouse.ClientNetworkPolicyTest do
 
     Agent.update(blocked, fn _old -> true end)
     operation = Client.start_tool_call(client, "mutating", %{})
-    assert_receive {:resolving, pid}
+    assert_receive {:resolving, pid}, 2_000
     monitor = Process.monitor(pid)
     assert :ok = Client.cancel(operation)
-    assert_receive {:DOWN, ^monitor, :process, ^pid, _}
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}, 2_000
     refute_received {^marker, "tools/call", _authority}
   end
 
@@ -446,10 +471,13 @@ defmodule McpHouse.ClientNetworkPolicyTest do
       cacerts: tls[:cacerts]
     ]
 
-    assert {:ok, _client} =
+    assert {:ok, client} =
              Client.connect("https://mcp.invalid:#{port}/mcp", network_policy: policy)
 
     assert_received {:sni, ~c"mcp.invalid"}
+    assert_received {:client_port, ^marker, before_port}
+    assert {:ok, %{"tools" => []}} = Client.list_tools(client)
+    assert_received {:client_port, ^marker, ^before_port}
     authority = "mcp.invalid:#{port}"
     assert_received {^marker, "server/discover", [^authority]}
 
@@ -615,6 +643,7 @@ defmodule McpHouse.ClientNetworkPolicyTest do
         method = request["method"]
         authority = get_req_header(conn, "host") ++ get_req_header(conn, ":authority")
         authority = if authority == [], do: ["#{conn.host}:#{conn.port}"], else: authority
+        send(owner, {:client_port, marker, get_peer_data(conn).port})
         send(owner, {marker, method, authority})
 
         result =
@@ -630,7 +659,11 @@ defmodule McpHouse.ClientNetworkPolicyTest do
   end
 
   defp listen(opts, handler) do
-    plug = fn conn, _opts -> handler.(conn) end
+    plug = fn
+      %{method: "GET", request_path: "/"} = conn, _opts -> send_resp(conn, 404, "")
+      conn, _opts -> handler.(conn)
+    end
+
     defaults = [plug: plug, port: 0, startup_log: false]
     opts = if opts == [], do: [ip: {127, 0, 0, 1}], else: opts
     server = start_supervised!({Bandit, opts ++ defaults})

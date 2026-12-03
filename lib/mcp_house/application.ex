@@ -8,6 +8,8 @@ defmodule McpHouse.Application do
   @impl true
   def start(_type, _args) do
     children = [
+      {Registry, keys: :unique, name: McpHouse.Client.Pools},
+      {DynamicSupervisor, strategy: :one_for_one, name: McpHouse.Client.PoolSupervisor},
       {Task.Supervisor, name: McpHouse.Client.Operations},
       {Registry, keys: :unique, name: McpHouse.LegacyStreams},
       {Registry, keys: :unique, name: McpHouse.Client.Subscriptions}

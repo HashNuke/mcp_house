@@ -181,6 +181,28 @@ defmodule McpHouse.ClientOutboundPolicyTest do
   end
 
   test "an active legacy tool can complete while its cancellation notification is in flight" do
+    assert {:ok, %{"content" => []}} = race_cancel(%{result: %{content: []}}, true)
+  end
+
+  for strict <- [true, false] do
+    @tag strict: strict
+    test "a solicited peer cancellation during local cancel, submission_errors=#{strict}", %{
+      strict: strict
+    } do
+      expected =
+        if strict, do: {:error, {:outcome_unknown, :cancelled}}, else: {:error, :cancelled}
+
+      assert race_cancel(%{error: %{code: -32_800, message: "Request cancelled"}}, strict) ==
+               expected
+    end
+  end
+
+  test "an unrelated correlated RPC error survives a racing cancellation" do
+    assert {:error, {:remote_error, {:rpc, %{"code" => -32_603}}}} =
+             race_cancel(%{error: %{code: -32_603, message: "Failure"}}, true)
+  end
+
+  defp race_cancel(response, strict) do
     owner = self()
 
     url =
@@ -206,7 +228,7 @@ defmodule McpHouse.ClientOutboundPolicyTest do
 
           receive do
             :complete ->
-              {:ok, conn} = chunk(conn, event(%{jsonrpc: "2.0", id: id, result: %{content: []}}))
+              {:ok, conn} = chunk(conn, event(Map.merge(%{jsonrpc: "2.0", id: id}, response)))
               conn
           after
             2_000 -> conn
@@ -226,7 +248,7 @@ defmodule McpHouse.ClientOutboundPolicyTest do
 
     operation =
       Client.start_tool_call(client, "mutating", %{},
-        submission_errors: true,
+        submission_errors: strict,
         on_progress: fn _params -> send(owner, {:operation_worker, self()}) end
       )
 
@@ -239,8 +261,9 @@ defmodule McpHouse.ClientOutboundPolicyTest do
     assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 1_000
     send(cancel_plug, :ack)
     assert :ok = Task.await(cancellation)
-    assert {:ok, %{"content" => []}} = Client.await(operation)
+    result = Client.await(operation)
     refute_receive {:tool, _id, _pid}
+    result
   end
 
   test "cancelling during a write checks the request ID before dispatch acknowledgement" do
@@ -287,6 +310,7 @@ defmodule McpHouse.ClientOutboundPolicyTest do
     assert {:error, {:outcome_unknown, {:transport, %Mint.TransportError{}}}} =
              Client.await(operation)
 
+    send(peer.pid, :operation_done)
     assert :single_tool_post = Task.await(peer)
   end
 
@@ -350,7 +374,8 @@ defmodule McpHouse.ClientOutboundPolicyTest do
   defp partial_response(:disconnect, listener, socket) do
     :ok = :inet.setopts(socket, linger: {true, 0})
     :gen_tcp.close(socket)
-    assert {:error, :timeout} = :gen_tcp.accept(listener, 300)
+    assert_receive :operation_done, 5_000
+    assert {:error, :timeout} = accept_request(listener, 300)
     :single_tool_post
   end
 
@@ -361,14 +386,29 @@ defmodule McpHouse.ClientOutboundPolicyTest do
   end
 
   defp raw_headers(listener) do
-    assert {:ok, socket} = :gen_tcp.accept(listener, 3_000)
-
-    assert {:ok, {:http_request, :POST, {:abs_path, "/mcp"}, {1, 1}}} =
-             :gen_tcp.recv(socket, 0, 2_000)
+    assert {:ok, socket, {:http_request, :POST, {:abs_path, "/mcp"}, {1, 1}}} =
+             accept_request(listener, 5_000)
 
     length = read_content_length(socket, nil)
     :ok = :inet.setopts(socket, packet: :raw)
     {socket, length}
+  end
+
+  # Loopback listeners can also receive HTTP discovery probes for the root path.
+  defp accept_request(listener, timeout) do
+    with {:ok, socket} <- :gen_tcp.accept(listener, timeout) do
+      case :gen_tcp.recv(socket, 0, 2_000) do
+        {:ok, {:http_request, :GET, {:abs_path, "/"}, _version}} ->
+          raw_response(socket, "404 Not Found", "")
+          accept_request(listener, timeout)
+
+        {:ok, request} ->
+          {:ok, socket, request}
+
+        error ->
+          flunk("could not read request line: #{inspect(error)}")
+      end
+    end
   end
 
   defp read_content_length(socket, length) do
@@ -514,6 +554,9 @@ defmodule McpHouse.ClientOutboundPolicyTest do
 
   defp endpoint(handler) do
     plug = fn
+      %{request_path: path} = conn, _opts when path != "/mcp" ->
+        send_resp(conn, 404, "")
+
       %{method: "GET"} = conn, _opts ->
         handler.(conn, nil)
 

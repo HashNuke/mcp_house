@@ -112,6 +112,36 @@ defmodule McpHouse.ServerPythonTest do
         ]
       ]
 
+      owner = self()
+
+      opts =
+        if revision == "2024-11-05" do
+          tag = make_ref()
+
+          :ok =
+            :telemetry.attach(
+              tag,
+              [:mcp_house, :server, :session],
+              &__MODULE__.observe_close/4,
+              owner
+            )
+
+          on_exit(fn -> :telemetry.detach(tag) end)
+
+          opts
+          |> Keyword.put(:legacy_sse_keepalive, 120)
+          |> Keyword.put(:sessions,
+            store: {McpHouse.Server.SessionStore.Memory, Router.Sessions},
+            namespace: "sse",
+            principal: fn conn ->
+              if conn.method == "GET", do: send(owner, {:stream, self()})
+              "test"
+            end
+          )
+        else
+          opts
+        end
+
       pid =
         start_supervised!({Bandit, plug: {McpHouse.Server, opts}, ip: {127, 0, 0, 1}, port: 0},
           id: :legacy
@@ -119,6 +149,13 @@ defmodule McpHouse.ServerPythonTest do
 
       {:ok, {_, port}} = ThousandIsland.listener_info(pid)
       run_python(sdk, "python_mcp_handshake.py", ["http://127.0.0.1:#{port}/mcp", revision])
+
+      if revision == "2024-11-05" do
+        assert_receive {:stream, pid}
+        assert_receive {:closed, ^pid}, 340
+        assert Registry.keys(McpHouse.LegacyStreams, pid) == []
+        assert :ets.info(:sys.get_state(Router.Sessions).table, :size) == 0
+      end
     end
   end
 
@@ -126,6 +163,11 @@ defmodule McpHouse.ServerPythonTest do
   test "Python SDK server wire tests pass against the mounted Plug", %{sdk: sdk, url: url} do
     run_python(sdk, "python_mcp_server_contract.py", [sdk, url])
   end
+
+  def observe_close(_, _, %{operation: :close, outcome: :ok}, owner),
+    do: send(owner, {:closed, self()})
+
+  def observe_close(_, _, _, _), do: :ok
 
   defp run_python(sdk, filename, args) do
     script = Path.expand("../support/" <> filename, __DIR__)

@@ -5,6 +5,7 @@ defmodule McpHouse.Server.MemoryStoreTest do
   use ExUnit.Case, async: true
   use McpHouse.Server.SessionStore.Contract
   alias McpHouse.Server.SessionStore.Memory
+  doctest Memory
 
   setup do
     clock = :atomics.new(1, [])
@@ -35,6 +36,25 @@ defmodule McpHouse.Server.MemoryStoreTest do
     assert :ets.info(:sys.get_state(ref).table, :size) == 1
   end
 
+  def whereis_name(owner) do
+    send(owner, {:resolving, self()})
+    Process.sleep(:infinity)
+  end
+
+  test "the native Memory timeout includes custom name resolution" do
+    owner = self()
+
+    task =
+      Task.async(fn ->
+        Memory.close({:via, __MODULE__, owner}, "ns", "id", "owner", "v", 500)
+      end)
+
+    assert_receive {:resolving, worker}, 2000
+    refute worker == task.pid
+    assert {:error, :unavailable} = Task.await(task, 2000)
+    refute Process.alive?(worker)
+  end
+
   test "a stopped store reports an outage", %{store: {_, ref}} do
     GenServer.stop(ref)
     assert {:error, :unavailable} = Memory.open(ref, "A", "alice", "v1", 10, 25)
@@ -62,9 +82,8 @@ defmodule McpHouse.Server.SharedStoreTest do
       :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
       {:ok, _} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
 
-      :peer.call(peer, Code, :require_file, [
-        Path.expand("../support/sqlite_session_store.exs", __DIR__)
-      ])
+      fixture = Path.expand("../support/sqlite_session_store.exs", __DIR__)
+      :peer.call(peer, Code, :require_file, [fixture], 15_000)
 
       assert :ok = :peer.call(peer, mod, :admit, [db, "a", id, "alice", "v1", :request])
       assert :ok = :peer.call(peer, mod, :close, [db, "a", id, "alice", "v1"])

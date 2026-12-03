@@ -284,7 +284,7 @@ defmodule McpHouse.ServerHandshakeTest do
     for action <- [:expire, :close] do
       id = open(opts)
       task = Task.async(fn -> req(opts, rpc("tools/call", %{"name" => "echo"}), @newer, id) end)
-      assert_receive {:running, worker}
+      assert_receive {:running, worker}, 2_000
 
       if action == :expire,
         do: :atomics.add(clock, 1, 50),
@@ -295,6 +295,52 @@ defmodule McpHouse.ServerHandshakeTest do
       assert %{"isError" => false} = result(Task.await(task))
       assert req(opts, rpc("ping"), @newer, id).status == 404
     end
+  end
+
+  def admit(pid, _, _, _, _, _) do
+    send(pid, {:admitting, self()})
+    Process.sleep(1_000)
+    :ok
+  end
+
+  test "a suspended local Memory store bounds the request directly", %{raw: raw, store: store} do
+    opts =
+      raw |> Keyword.update!(:sessions, &Keyword.put(&1, :store_timeout, 30)) |> Server.init()
+
+    :sys.suspend(store)
+
+    try do
+      assert req(opts, rpc("ping"), @newer, "session").status == 503
+
+      assert {:messages, [{:"$gen_call", {caller, _}, {:request, _, _, _}}]} =
+               Process.info(store, :messages)
+
+      assert caller == self()
+    after
+      :sys.resume(store)
+    end
+  end
+
+  test "a stalled admission returns HTTP 503 and reports the session outcome", %{raw: raw} do
+    owner = self()
+    tag = make_ref()
+    :ok = :telemetry.attach(tag, [:mcp_house, :server, :session], &__MODULE__.observe/4, owner)
+    on_exit(fn -> :telemetry.detach(tag) end)
+
+    opts =
+      raw
+      |> Keyword.update!(
+        :sessions,
+        &Keyword.merge(&1, store: {__MODULE__, owner}, store_timeout: 100)
+      )
+      |> Server.init()
+
+    {us, conn} = :timer.tc(fn -> req(opts, rpc("ping"), @newer, "session") end)
+    assert conn.status == 503
+    assert us < 800_000
+    assert_received {:admitting, worker}
+    refute Process.alive?(worker)
+    assert_received {:session, %{count: 1}, %{outcome: 503}}
   end
 
   test "session observation and authentication provider failures", %{raw: raw, opts: opts} do

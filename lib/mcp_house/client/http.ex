@@ -2,7 +2,7 @@ defmodule McpHouse.Client.HTTP do
   @moduledoc false
 
   alias McpHouse.Client.{Deadline, Limits, NetworkPolicy, SSE}
-  alias McpHouse.Client.HTTP.Dial
+  alias McpHouse.Client.HTTP.{Dial, Pool}
   alias Mint.HTTP
   alias Plug.Conn.Utils
 
@@ -11,6 +11,9 @@ defmodule McpHouse.Client.HTTP do
     deadline = Keyword.get_lazy(opts, :deadline, fn -> Deadline.from_timeout(timeout) end)
 
     state = %{
+      pool_key: pool_key(opts[:connection_ref], endpoint, opts[:long_lived]),
+      reused: false,
+      fresh_only: false,
       status: nil,
       mode: nil,
       headers: [],
@@ -57,6 +60,10 @@ defmodule McpHouse.Client.HTTP do
     )
   end
 
+  defp pool_key(nil, _, _), do: nil
+  defp pool_key(_, _, mode) when not is_nil(mode), do: nil
+  defp pool_key(ref, endpoint, _), do: {ref, endpoint.scheme, endpoint.host, endpoint.port}
+
   defp send_request(endpoint, method, headers, body, response, deadline, state) do
     context =
       Map.merge(state.request_context, %{
@@ -85,9 +92,16 @@ defmodule McpHouse.Client.HTTP do
         |> maybe_resume_after_disconnect(state)
       end
 
-    result
-    |> capture_initialize_error(state)
-    |> maybe_resume(endpoint, headers, response, deadline)
+    if result == :retry_fresh do
+      send_request(endpoint, method, headers, body, response, deadline, %{
+        state
+        | fresh_only: true
+      })
+    else
+      result
+      |> capture_initialize_error(state)
+      |> maybe_resume(endpoint, headers, response, deadline)
+    end
   end
 
   defp prepare_attempt(endpoint, state, headers, deadline) do
@@ -161,18 +175,14 @@ defmodule McpHouse.Client.HTTP do
 
   defp request_once(endpoint, method, headers, body, response, deadline, state, targets) do
     connect_deadline = Deadline.cap(deadline, state.limits.connect_timeout)
-    dial = fn -> connect(endpoint, targets, connect_deadline, state.limits.connect_timeout) end
 
-    exchange = fn conn ->
-      try do
-        with {:ok, headers} <- finalize_headers(state, headers, deadline),
-             :ok <- admit_request(state, deadline),
-             :ok <- set_send_timeout(conn, endpoint.scheme, deadline) do
-          send_wire_request(conn, endpoint, method, headers, body, response, deadline, state)
-        end
-      after
-        HTTP.close(conn)
-      end
+    dial = fn -> checkout_or_connect(endpoint, targets, connect_deadline, state) end
+
+    exchange = fn {conn, reused} ->
+      exchange_socket(conn, endpoint, method, headers, body, response, deadline, %{
+        state
+        | reused: reused
+      })
     end
 
     if state.bounded_callbacks or not is_nil(state.network_policy) or state.limits != %Limits{} do
@@ -182,10 +192,59 @@ defmodule McpHouse.Client.HTTP do
     end
   end
 
-  defp set_send_timeout(conn, scheme, deadline) do
+  defp checkout_or_connect(endpoint, {addresses, _} = targets, deadline, state) do
+    key = unless state.fresh_only, do: state.pool_key
+
+    case Pool.checkout(key, addresses, deadline) do
+      {:ok, conn} ->
+        {:ok, {conn, true}}
+
+      :miss ->
+        with {:ok, conn} <- connect(endpoint, targets, deadline, state.limits.connect_timeout),
+             do: {:ok, {conn, false}}
+    end
+  end
+
+  defp exchange_socket(conn, endpoint, method, headers, body, response, deadline, state) do
+    with_socket(conn, state, fn ->
+      with :ok <- stream_buffer(conn, endpoint.scheme, state.long_lived),
+           {:ok, headers} <- finalize_headers(state, headers, deadline),
+           :ok <- admit_request(state, deadline),
+           :ok <- set_send_timeout(conn, endpoint.scheme, deadline, state.reused) do
+        send_wire_request(conn, endpoint, method, headers, body, response, deadline, state)
+      end
+    end)
+  end
+
+  defp with_socket(conn, state, exchange) do
+    case exchange.() do
+      {:complete, latest, result} ->
+        Pool.checkin(state.pool_key, latest, state.limits.keepalive_timeout, state.deadline)
+        result
+
+      result ->
+        HTTP.close(conn)
+        result
+    end
+  catch
+    kind, reason ->
+      HTTP.close(conn)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp stream_buffer(_, _, nil), do: :ok
+  defp stream_buffer(conn, scheme, _), do: set_socket_options(conn, scheme, buffer: 131_072)
+
+  defp set_send_timeout(conn, scheme, deadline, reused?) do
     case Deadline.remaining(deadline) do
-      0 -> {:error, :timeout}
-      remaining -> set_socket_options(conn, scheme, send_timeout: remaining)
+      0 ->
+        {:error, :timeout}
+
+      remaining ->
+        case set_socket_options(conn, scheme, send_timeout: remaining) do
+          {:error, {:transport, _}} when reused? -> :retry_fresh
+          result -> result
+        end
     end
   end
 
@@ -233,8 +292,20 @@ defmodule McpHouse.Client.HTTP do
     opts = [mode: :passive, hostname: endpoint.host, transport_opts: transport_opts]
 
     case HTTP.connect(scheme, address, endpoint.port, opts) do
-      {:ok, conn} -> {:ok, conn}
-      {:error, error} -> transport_error(error)
+      {:ok, conn} ->
+        {:ok, HTTP.put_private(conn, :peer_address, peer_address(conn, scheme, address))}
+
+      {:error, error} ->
+        transport_error(error)
+    end
+  end
+
+  defp peer_address(conn, scheme, fallback) do
+    transport = if scheme == :https, do: :ssl, else: :inet
+
+    case transport.peername(HTTP.get_socket(conn)) do
+      {:ok, {ip, _}} -> ip
+      _ -> fallback
     end
   end
 
@@ -260,6 +331,9 @@ defmodule McpHouse.Client.HTTP do
             else: state
 
         receive_response(conn, ref, response, deadline, state)
+
+      {:error, _conn, error} when state.reused ->
+        if stale_write?(error), do: :retry_fresh, else: transport_error(error)
 
       {:error, _conn, error} ->
         transport_error(error)
@@ -359,21 +433,53 @@ defmodule McpHouse.Client.HTTP do
   defp path(%URI{path: path, query: query}), do: (path || "/") <> "?" <> query
 
   defp receive_response(conn, ref, id, deadline, state) do
-    remaining = Deadline.remaining(current_deadline(state))
+    read_deadline = current_deadline(state)
 
-    if remaining > 0 do
-      conn
-      |> HTTP.recv(0, remaining)
-      |> handle_receive(ref, id, deadline, state)
-    else
-      capture_initialize_error({:error, :timeout}, state)
+    case Deadline.remaining(read_deadline) do
+      0 ->
+        capture_initialize_error({:error, :timeout}, state)
+
+      remaining ->
+        result = HTTP.recv(conn, 0, remaining)
+
+        if Deadline.remaining(read_deadline) > 0,
+          do: handle_receive(result, ref, id, deadline, state),
+          else: expired_read(result, ref, state)
     end
   end
 
+  defp expired_read({:error, conn, _error, events}, ref, state),
+    do: expired_read({:ok, conn, events}, ref, state)
+
+  # The peer may have allocated a session in this read. Keep its ID for DELETE
+  # without delivering an expired response or running any stream callbacks.
+  defp expired_read({:ok, _conn, events}, ref, %{capture_initialize: true, mode: nil} = state) do
+    state =
+      Enum.reduce_while(events, state, fn
+        {:status, ^ref, status}, acc ->
+          {:cont, %{acc | status: status}}
+
+        {:headers, ^ref, headers}, %{status: 200} = acc ->
+          {:halt, track_initialize_session(acc, headers)}
+
+        _, acc ->
+          {:cont, acc}
+      end)
+
+    capture_initialize_error({:error, :timeout}, state)
+  end
+
+  defp expired_read(_result, _ref, state), do: capture_initialize_error({:error, :timeout}, state)
+
   defp handle_receive({:ok, conn, events}, ref, id, deadline, state) do
     case consume(events, ref, id, state) do
-      {:more, state} -> receive_response(conn, ref, id, deadline, state)
-      result -> result
+      {:more, state} ->
+        receive_response(conn, ref, id, deadline, state)
+
+      result ->
+        if state.pool_key && HTTP.open?(conn) && {:done, ref} in events,
+          do: {:complete, conn, result},
+          else: result
     end
   end
 
@@ -384,11 +490,23 @@ defmodule McpHouse.Client.HTTP do
     end
   end
 
+  defp receive_failure(error, %{reused: true, status: nil, request_context: context}) do
+    if context[:rpc_method] != "tools/call" and retryable_disconnect?(error),
+      do: :retry_fresh,
+      else: transport_error(error)
+  end
+
   defp receive_failure(error, %{mode: :sse} = state) do
     if retryable_disconnect?(error), do: stream_ended(state), else: transport_error(error)
   end
 
   defp receive_failure(error, _state), do: transport_error(error)
+
+  defp stale_write?(%Mint.HTTPError{reason: reason})
+       when reason in [:closed, :closed_for_writing, :unprocessed], do: true
+
+  defp stale_write?(%Mint.TransportError{reason: :epipe}), do: true
+  defp stale_write?(error), do: retryable_disconnect?(error)
 
   defp retryable_disconnect?(%Mint.TransportError{reason: reason}),
     do: reason in [:closed, :econnreset, :econnaborted, :econnrefused]

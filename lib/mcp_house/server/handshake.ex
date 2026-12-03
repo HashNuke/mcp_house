@@ -13,7 +13,9 @@ defmodule McpHouse.Server.Handshake do
              Enum.all?(versions, &(&1 in @supported)) and versions == Enum.uniq(versions),
            do: raise(ArgumentError, "expected distinct supported protocol_versions")
 
-    sessions = Sessions.config(Keyword.get(opts, :sessions))
+    hooks = handler_context!(Keyword.get(opts, :handler_context, []))
+
+    sessions = Sessions.config(Keyword.get(opts, :sessions), hooks)
     legacy = Enum.reject(versions, &(&1 == @modern))
     if sessions && legacy == [], do: raise(ArgumentError, "sessions require a handshake revision")
 
@@ -21,8 +23,16 @@ defmodule McpHouse.Server.Handshake do
       modern: @modern in versions,
       versions: Enum.filter(legacy, &(&1 in @legacy)),
       sse: "2024-11-05" in legacy,
-      sessions: sessions
+      sessions: sessions,
+      handler_context: hooks
     }
+  end
+
+  defp handler_context!(hooks) do
+    if is_list(hooks) and
+         Enum.all?(hooks, &match?({c, r} when is_function(c, 0) and is_function(r, 1), &1)),
+       do: hooks,
+       else: raise(ArgumentError, "expected :handler_context capture/restore pairs")
   end
 
   def route(conn, body, config) do

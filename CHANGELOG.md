@@ -6,6 +6,23 @@
 
 - Streamable HTTP clients can reject ordinary credentials before DNS with `request_headers_phase: :before_dns` and check admission for each wire attempt, including retirement, before DNS or dialing with `:prepare_request`. The final cleanup header provider can still claim its grant immediately before the write.
 
+- Mounts can pass process-local context to handler and session-store workers with `:handler_context`. Workers inherit the request's Logger metadata.
+
+### Changed
+
+- Session store calls now have a 5,000 ms deadline. Configure `:store_timeout` under `:sessions` to change it or pass `:infinity`. A timeout returns HTTP 503. Adapters can implement `open/7`, `admit/7` and `close/6` to honor a finite timeout directly when no context hooks are configured.
+- Completed asynchronous operations retain uncollected results for 60 seconds. Set `:result_ttl` when starting a tool call, listener or subscription to change retention. Invalid durations return `{:error, :invalid_stream_options}` for listeners and subscriptions and return `{:error, :invalid_result_ttl}` through `await/2` for tool calls, before any request is sent.
+- Incoming stdio lines default to a 16 MiB cap. Set `limits: [response_bytes: bytes]` when connecting to accommodate larger messages.
+
+### Fixed
+
+- HTTP clients reuse eligible keep-alive connections in on-demand, per-client, per-origin pools and close idle connections after `:keepalive_timeout` (default 2,000 ms).
+- HTTP reads that complete after their deadline return a timeout. A session ID received during a late initialize response is still used for cleanup.
+- Cancelling an active legacy HTTP tool call reports cancellation consistently when the peer sends its cancellation reply while the notification is in flight.
+- The stdio client assembles fragmented lines without rescanning accumulated data.
+- Long-lived SSE clients use a 128 KiB receive buffer to reduce memory per idle stream.
+- Legacy HTTP+SSE mounts release disconnected streams and sessions on a failed chunk write, usually within about two keepalive intervals. Set `:legacy_sse_keepalive` in milliseconds to change the 5,000 ms default.
+
 ## 0.5.0 - 2026-12-03
 
 ### Added

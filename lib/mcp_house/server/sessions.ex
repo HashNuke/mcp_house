@@ -1,10 +1,11 @@
 defmodule McpHouse.Server.Sessions do
   @moduledoc false
   import Plug.Conn
+  alias McpHouse.Server.Execution
 
-  def config(nil), do: nil
+  def config(nil, _hooks), do: nil
 
-  def config(opts) do
+  def config(opts, hooks) do
     {adapter, ref} = Keyword.fetch!(opts, :store)
     principal = Keyword.fetch!(opts, :principal)
     namespace = Keyword.fetch!(opts, :namespace)
@@ -15,6 +16,8 @@ defmodule McpHouse.Server.Sessions do
 
     %{
       adapter: adapter,
+      hooks: hooks,
+      timeout: Execution.timeout!(Keyword.get(opts, :store_timeout, 5000), :store_timeout),
       ref: ref,
       namespace: namespace,
       principal: principal,
@@ -68,7 +71,7 @@ defmodule McpHouse.Server.Sessions do
   end
 
   defp operate(c, :open, owner, conn, rev) do
-    case invoke(c.adapter, :open, [c.ref, c.namespace, owner, rev, c.idle, c.lifetime]) do
+    case invoke(c, :open, [c.ref, c.namespace, owner, rev, c.idle, c.lifetime]) do
       {:ok, id} when is_binary(id) ->
         if Regex.match?(~r/\A[!-~]+\z/, id),
           do: {:ok, put_resp_header(conn, "mcp-session-id", id)},
@@ -86,8 +89,8 @@ defmodule McpHouse.Server.Sessions do
 
         result =
           if action == :close,
-            do: invoke(c.adapter, :close, args),
-            else: invoke(c.adapter, :admit, args ++ [action])
+            do: invoke(c, :close, args),
+            else: invoke(c, :admit, args ++ [action])
 
         case result do
           :ok -> {:ok, conn}
@@ -101,8 +104,21 @@ defmodule McpHouse.Server.Sessions do
     end
   end
 
-  defp invoke(module, fun, args) do
-    apply(module, fun, args)
+  defp invoke(%{timeout: :infinity, adapter: adapter}, fun, args), do: call(adapter, fun, args)
+
+  defp invoke(%{adapter: adapter, timeout: ms, hooks: hooks}, fun, args) do
+    deadline = System.monotonic_time(:millisecond) + ms
+
+    if hooks == [] and Code.ensure_loaded?(adapter) and
+         function_exported?(adapter, fun, length(args) + 1) do
+      call(adapter, fun, args ++ [Execution.remaining(deadline)])
+    else
+      Execution.store_call(deadline, hooks, fn -> call(adapter, fun, args) end)
+    end
+  end
+
+  defp call(adapter, fun, args) do
+    apply(adapter, fun, args)
   rescue
     _ -> {:error, :unavailable}
   catch

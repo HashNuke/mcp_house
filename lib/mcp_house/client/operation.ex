@@ -17,14 +17,14 @@ defmodule McpHouse.Client.Operation do
   defstruct [:server, :format_result]
 
   @doc false
-  def start(run, on_cancel, order \\ :async, format_result \\ nil) do
-    {:ok, server} = GenServer.start(__MODULE__, {self(), run, on_cancel, order})
+  def start(run, on_cancel, order \\ :async, format_result \\ nil, ttl \\ 60_000) do
+    {:ok, server} = GenServer.start(__MODULE__, {self(), run, on_cancel, order, ttl})
     %__MODULE__{server: server, format_result: format_result}
   end
 
   @doc false
-  def start_setup(acquire, setup) do
-    {:ok, server} = GenServer.start(__MODULE__, {:setup, self(), acquire, setup})
+  def start_setup(acquire, setup, ttl \\ 60_000) do
+    {:ok, server} = GenServer.start(__MODULE__, {:setup, self(), acquire, setup, ttl})
     %__MODULE__{server: server}
   end
 
@@ -33,7 +33,8 @@ defmodule McpHouse.Client.Operation do
 
   The timeout is in milliseconds and defaults to 5,000. Pass `:infinity`
   to wait without a limit. A wait timeout returns `{:error, :await_timeout}`
-  and leaves the operation running. Collect a terminal result once.
+  and leaves the operation running. Collect a terminal result once, within the
+  configured `:result_ttl` after completion. Later awaits return `{:error, :operation_closed}`.
   """
   def await(%__MODULE__{server: server, format_result: format}, timeout \\ 5_000) do
     result = GenServer.call(server, {:await, timeout}, :infinity)
@@ -59,12 +60,12 @@ defmodule McpHouse.Client.Operation do
   end
 
   @impl true
-  def init({:setup, owner, acquire, setup}) do
-    {:ok, new_state(owner), {:continue, {:setup, acquire, setup}}}
+  def init({:setup, owner, acquire, setup, ttl}) do
+    {:ok, new_state(owner, ttl), {:continue, {:setup, acquire, setup}}}
   end
 
-  def init({owner, run, cancel, order}) do
-    {:ok, start_worker(new_state(owner), run, cancel, order)}
+  def init({owner, run, cancel, order, ttl}) do
+    {:ok, start_worker(new_state(owner, ttl), run, cancel, order)}
   end
 
   @impl true
@@ -84,8 +85,9 @@ defmodule McpHouse.Client.Operation do
     end
   end
 
-  defp new_state(owner) do
+  defp new_state(owner, ttl) do
     %{
+      ttl: ttl,
       owner: Process.monitor(owner),
       task: nil,
       cancel: nil,
@@ -234,6 +236,8 @@ defmodule McpHouse.Client.Operation do
   def handle_info({:operation_dispatched, id}, state),
     do: {:noreply, %{state | armed: true, wire_id: id}}
 
+  def handle_info(:release_result, %{result: {:finished, _}} = state), do: {:stop, :normal, state}
+
   def handle_info(_message, state), do: {:noreply, state}
 
   defp cancel_serialized(state, from) do
@@ -265,17 +269,34 @@ defmodule McpHouse.Client.Operation do
   defp cancel_pending(%{armed: false} = state) do
     terminal = stop_worker(state.task)
 
-    receive do
-      {:operation_dispatched, id} -> {notify_cancelled(%{state | wire_id: id}), terminal}
-    after
-      0 -> {cancel_unconfirmed(state, terminal), terminal}
-    end
+    outcome =
+      receive do
+        {:operation_dispatched, id} -> notify_cancelled(%{state | wire_id: id})
+      after
+        0 -> cancel_unconfirmed(state, terminal)
+      end
+
+    # Here the worker had already stopped before we sent the notification.
+    {if(outcome == :legacy_cancel_sent, do: :ok, else: outcome), terminal}
   end
 
   defp cancel_pending(state) do
     outcome = notify_cancelled(state)
-    {outcome, stop_worker(state.task)}
+    terminal = stop_worker(state.task)
+
+    if outcome == :legacy_cancel_sent,
+      do: {:ok, legacy_cancel_result(terminal)},
+      else: {outcome, terminal}
   end
+
+  # The 2025 HTTP transport may reply to the active request before the
+  # notification POST returns. Both arrivals represent the same cancellation.
+  defp legacy_cancel_result({:error, {:rpc, %{"code" => -32_800}}}), do: {:error, :cancelled}
+
+  defp legacy_cancel_result({:error, {:remote_error, {:rpc, %{"code" => -32_800}}}}),
+    do: {:error, :cancelled}
+
+  defp legacy_cancel_result(result), do: result
 
   defp cancel_unconfirmed(%{cancel: cancel} = state, {:error, :cancelled})
        when is_function(cancel, 1),
@@ -340,6 +361,8 @@ defmodule McpHouse.Client.Operation do
     {:stop, :normal, %{state | task: nil, waiter: nil}}
   end
 
-  defp finish_waiter(state, result),
-    do: {:noreply, %{state | task: nil, result: {:finished, result}, cancel: nil}}
+  defp finish_waiter(state, result) do
+    if state.ttl != :infinity, do: Process.send_after(self(), :release_result, state.ttl)
+    {:noreply, %{state | task: nil, result: {:finished, result}, cancel: nil}}
+  end
 end

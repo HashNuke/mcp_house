@@ -2,15 +2,16 @@ defmodule McpHouse.Server.Execution do
   @moduledoc false
   alias Plug.Conn
 
-  def timeout!(:infinity), do: :infinity
-  def timeout!(ms) when is_integer(ms) and ms in 1..4_294_967_295, do: ms
+  def timeout!(value, name \\ :handler_timeout)
+  def timeout!(:infinity, _name), do: :infinity
+  def timeout!(ms, _name) when is_integer(ms) and ms in 1..4_294_967_295, do: ms
 
-  def timeout!(_),
-    do: raise(ArgumentError, "handler_timeout must be positive milliseconds or :infinity")
+  def timeout!(_, name),
+    do: raise(ArgumentError, "#{name} must be positive milliseconds or :infinity")
 
-  def run(conn, timeout, operation, callback) do
+  def run(conn, timeout, operation, hooks, callback) do
     started = System.monotonic_time()
-    result = execute(conn, timeout, callback)
+    result = execute(conn, timeout, hooks, callback)
 
     :telemetry.execute(
       [:mcp_house, :server, :execution],
@@ -26,22 +27,20 @@ defmodule McpHouse.Server.Execution do
   defp outcome({:ok, _}), do: :ok
   defp outcome(_), do: :error
 
-  defp execute(conn, :infinity, callback),
+  defp execute(conn, :infinity, _hooks, callback),
     do: safe_call(callback, Conn.assign(conn, :mcp_deadline, :infinity))
 
-  defp execute(conn, ms, callback) do
+  defp execute(conn, ms, hooks, callback) do
     deadline = System.monotonic_time(:millisecond) + ms
     owner = self()
-    callers = [owner | Process.get(:"$callers", [])]
     tag = make_ref()
 
-    {guard, monitor} =
-      spawn_monitor(fn ->
-        supervise(owner, tag, deadline, fn ->
-          Process.put(:"$callers", callers)
-          safe_call(callback, Conn.assign(conn, :mcp_deadline, deadline))
-        end)
+    work =
+      with_context(hooks, fn ->
+        safe_call(callback, Conn.assign(conn, :mcp_deadline, deadline))
       end)
+
+    {guard, monitor} = spawn_monitor(fn -> supervise(owner, tag, deadline, work) end)
 
     receive do
       {^tag, result} ->
@@ -50,6 +49,29 @@ defmodule McpHouse.Server.Execution do
 
       {:DOWN, ^monitor, :process, ^guard, _} ->
         failure()
+    end
+  catch
+    _, _ -> failure()
+  end
+
+  @doc """
+  Captures the current caller chain, Logger metadata and hook values for a worker.
+
+      iex> owner = self()
+      iex> work = McpHouse.Server.Execution.with_context([], fn -> hd(Process.get(:"$callers")) end)
+      iex> Task.await(Task.async(work)) == owner
+      true
+  """
+  def with_context(hooks, callback) do
+    callers = [self() | Process.get(:"$callers", [])]
+    metadata = :logger.get_process_metadata()
+    captured = Enum.map(hooks, fn {capture, restore} -> {restore, capture.()} end)
+
+    fn ->
+      Process.put(:"$callers", callers)
+      if is_map(metadata), do: :logger.set_process_metadata(metadata)
+      Enum.each(captured, fn {restore, value} -> restore.(value) end)
+      callback.()
     end
   end
 
@@ -78,10 +100,73 @@ defmodule McpHouse.Server.Execution do
   defp finish(:worker_failed, _, _), do: :ok
 
   defp finish(result, worker, monitor) do
-    if result in [:timeout, :abandoned], do: Process.exit(worker, :kill)
+    if result in [:timeout, :abandoned] do
+      Process.unlink(worker)
+      Process.exit(worker, :kill)
+    end
 
     receive do
       {:DOWN, ^monitor, :process, ^worker, _} -> :ok
+    end
+  end
+
+  @doc """
+  Runs a store callback in a monitored worker until its monotonic deadline.
+
+      iex> deadline = System.monotonic_time(:millisecond) + 1000
+      iex> McpHouse.Server.Execution.store_call(deadline, [], fn -> :ok end)
+      :ok
+  """
+  def store_call(deadline, hooks, callback) do
+    owner = self()
+    tag = make_ref()
+    work = with_context(hooks, callback)
+
+    {worker, monitor} =
+      spawn_monitor(fn ->
+        worker = self()
+        spawn_link(fn -> watch(owner, worker, deadline) end)
+        result = work.()
+        if remaining(deadline) > 0, do: send(owner, {tag, result})
+      end)
+
+    await_exit(worker, monitor, deadline)
+
+    # Signals from the worker are ordered. After DOWN, its reply is either
+    # already in our mailbox or will never arrive.
+    receive do
+      {^tag, result} -> result
+    after
+      0 -> {:error, :unavailable}
+    end
+  catch
+    _, _ -> {:error, :unavailable}
+  end
+
+  defp await_exit(worker, monitor, deadline) do
+    receive do
+      {:DOWN, ^monitor, :process, ^worker, _} -> :ok
+    after
+      remaining(deadline) ->
+        Process.exit(worker, :kill)
+
+        receive do
+          {:DOWN, ^monitor, :process, ^worker, _} -> :ok
+        end
+    end
+  end
+
+  # Only pids and the deadline cross into the watcher. It can stop a blocked
+  # callback even if the request has been killed or suspended.
+  defp watch(owner, worker, deadline) do
+    parent = Process.monitor(owner)
+    child = Process.monitor(worker)
+
+    receive do
+      {:DOWN, ^parent, :process, ^owner, _} -> Process.exit(worker, :kill)
+      {:DOWN, ^child, :process, ^worker, _} -> :ok
+    after
+      remaining(deadline) -> Process.exit(worker, :kill)
     end
   end
 

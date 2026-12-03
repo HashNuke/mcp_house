@@ -15,6 +15,15 @@ defmodule McpHouse.Server.SessionStore do
   phase idempotently; admission may occur immediately after initialize.
   Closing prevents new admissions. Already admitted work can finish.
 
+  For each operation an adapter can implement the optional callback with an
+  extra trailing timeout in milliseconds. On a mount with a finite store
+  timeout and no context hooks the request process calls that arity directly.
+  The adapter must bound the entire call, including name resolution, and return
+  `{:error, :unavailable}` on timeout. Each operation must remain atomic.
+  A queued operation may commit after timeout but must never leave a partially
+  updated session. Other finite calls use an isolated worker and the ordinary
+  arity. An infinite timeout calls the ordinary arity inline.
+
   Adapter authors can load `priv/session_store_contract.exs` in ExUnit and
   use `McpHouse.Server.SessionStore.Contract` with an isolated store and clock.
   """
@@ -27,4 +36,27 @@ defmodule McpHouse.Server.SessionStore do
   @callback admit(ref, namespace, binary(), principal, binary(), :initialized | :request) ::
               :ok | rejection
   @callback close(ref, namespace, binary(), principal, binary()) :: :ok | rejection
+  @callback open(
+              ref,
+              namespace,
+              principal,
+              binary(),
+              pos_integer(),
+              pos_integer(),
+              non_neg_integer()
+            ) ::
+              {:ok, binary()} | {:error, :unavailable}
+  @callback admit(
+              ref,
+              namespace,
+              binary(),
+              principal,
+              binary(),
+              :initialized | :request,
+              non_neg_integer()
+            ) ::
+              :ok | rejection
+  @callback close(ref, namespace, binary(), principal, binary(), non_neg_integer()) ::
+              :ok | rejection
+  @optional_callbacks open: 7, admit: 7, close: 6
 end

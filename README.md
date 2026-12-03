@@ -170,7 +170,11 @@ For `2024-11-05`, point the client at the mount URL (for example,
 stream and advertises the POST URL under the mount, such as
 `/mcp/messages?session_id=…`. Forward both paths to the Plug. In a multi-node
 deployment, route the POSTs to the node holding the stream. Closing the
-client closes its stream. The stdio client also accepts all five revisions.
+client closes its stream. The mount releases its stream registration and session
+when a chunk write fails. The first write after peer close can still succeed,
+so idle cleanup usually takes up to about two keepalive intervals. Configure
+the interval with `:legacy_sse_keepalive` in positive milliseconds (default 5,000).
+The stdio client also accepts all five revisions.
 
 Legacy clients carry the method and tool arguments in the JSON body. If your
 upstream access policy relies on modern routing headers, keep the mount on
@@ -272,14 +276,27 @@ also checks an independent SQLite adapter across two BEAM nodes using Python 3.
 Set `handler_timeout: 5_000` on a mount to bound listing, visibility and
 tool execution, resource reads and prompt rendering. A tool map can set its own `:handler_timeout`, including a
 longer duration. The default `:infinity` runs inline. With a finite limit,
-a request-owned worker runs the callbacks, so handlers should use connection
-assigns for caller context. `McpHouse.Server.remaining_time(conn)` returns
+a request-owned worker runs the callbacks with the request's Logger metadata.
+To carry additional process-local context, configure capture and restore functions,
+for example `handler_context: [{&OpenTelemetry.Ctx.get_current/0, &OpenTelemetry.Ctx.attach/1}]`.
+The request process captures the values and the worker restores them in list order. `McpHouse.Server.remaining_time(conn)` returns
 the remaining milliseconds or `:infinity` for downstream calls.
 
 Expiry terminates the worker before replying with JSON-RPC code `-32603`
 and `data.type` equal to `"handler_timeout"`. Terminating the request process
 also stops its worker. Hosts own independently spawned tasks, database
 transactions, and any effects already committed to external services.
+
+Session store open, admit and close calls use a separate `:store_timeout` under
+`:sessions` (5,000 ms by default). Set a positive millisecond value or `:infinity`.
+Expiry returns HTTP 503 and reports session outcome `503`. The principal callback
+runs in the request process. With no context hooks, an adapter can implement any of
+`open/7`, `admit/7` and `close/6` to run that operation inline with the
+remaining timeout as its last argument. These callbacks must return
+`{:error, :unavailable}` on timeout and keep each operation atomic.
+Memory implements all three. Other finite calls use a bounded worker.
+Finite store workers inherit the same context as handler workers.
+An adapter can still commit an already queued write after the request returns 503.
 
 Attach telemetry handlers to `[:mcp_house, :server, :session]` for an operation
 count and `[:mcp_house, :server, :execution]` for a duration in native time
@@ -349,7 +366,10 @@ process manager needs a configured `SHELL` and builds a native executable.
 :ok = Client.close(local)
 ~~~
 
-The process calling `connect_stdio/3` owns the subprocess.
+The process calling `connect_stdio/3` owns the subprocess. Each incoming JSON-RPC
+line has a 16 MiB default limit. Configure `limits: [response_bytes: bytes]` on
+`connect_stdio/3`. Overflow stops the subprocess and fails outstanding requests
+with `{:error, {:size_limit, :response_bytes}}`.
 
 ## Protected HTTP endpoints
 
@@ -399,6 +419,8 @@ the per-attempt context and returns `:ok` or `{:error, reason}` with an atom rea
 Keep single-use claims in `:cleanup_headers` so a failed dial cannot consume them.
 
 The HTTP `:timeout` applies to the whole operation, including SSE recovery.
+A socket read that completes after its deadline returns `{:error, :timeout}`
+even if the peer's reply is already buffered.
 For example, `limits: [dns_timeout: 1000, connect_timeout: 5000,
 stream_handshake_timeout: 15000]` caps resolution, dialing and waiting for
 stream GET response headers inside that deadline. Set setup, cleanup, and
@@ -407,11 +429,27 @@ request, response, SSE frame, and aggregate SSE stream byte limits. The client
 accepts identity encoding. See `McpHouse.Client.connect/2` for option names and
 defaults.
 
+Each HTTP client reuses up to eight idle keep-alive connections per origin.
+Each client and origin has its own pool process, started on demand. It exits
+when the last connection is taken or expires and no reservations remain.
+`limits: [keepalive_timeout: 2_000]` sets the idle lifetime in milliseconds.
+`Client.close/1` releases pooled connections. Long-lived SSE streams use dedicated
+connections with a 128 KiB receive buffer.
+
 ## Progress, subscriptions, and elicitation
 
 Pass `on_progress: fn params -> ... end` to `call_tool/4`. Use
 `start_tool_call/4` when the caller needs to cancel a running request or
 continue other work. `await/2` collects its result and `cancel/1` stops it.
+Tool calls, session streams and subscriptions retain completed results for 60 seconds.
+Set `:result_ttl` to a nonnegative millisecond count or `:infinity` when starting the operation.
+An invalid TTL returns `{:error, :invalid_stream_options}` from a session stream or subscription
+and `{:error, :invalid_result_ttl}` from `await/2` for a background tool call.
+An invalid TTL prevents the tool request from being sent.
+After expiry, `await/2` returns `{:error, :operation_closed}`.
+For legacy HTTP calls, a peer cancellation reply (RPC code `-32800`) received
+during a successful local cancellation gives the same terminal cancellation
+result as a locally stopped request.
 On a resumable `2025-11-25` SSE response, the client resumes by event ID
 without resending the tool call.
 
