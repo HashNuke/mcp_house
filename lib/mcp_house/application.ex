@@ -7,7 +7,10 @@ defmodule McpHouse.Application do
 
   @impl true
   def start(_type, _args) do
-    children = [{Task.Supervisor, name: McpHouse.Client.Operations}]
+    children = [
+      {Task.Supervisor, name: McpHouse.Client.Operations},
+      {Registry, keys: :unique, name: McpHouse.Client.Subscriptions}
+    ]
 
     # See https://hexdocs.pm/elixir/Supervisor.html
     # for other strategies and supported options

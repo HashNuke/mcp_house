@@ -1,0 +1,266 @@
+defmodule McpHouse.ClientSubscriptionsTest do
+  use ExUnit.Case, async: true
+
+  import Plug.Conn
+
+  alias McpHouse.Client
+
+  test "rejects unavailable subscriptions before making the request" do
+    url =
+      endpoint(fn conn, %{"method" => "server/discover", "id" => id} ->
+        json(conn, id, %{"supportedVersions" => ["2026-07-28"], "capabilities" => %{}})
+      end)
+
+    assert {:ok, client} = Client.connect(url)
+
+    assert {:error, {:unsupported_capability, "subscriptions"}} =
+             Client.subscribe(client, %{"toolsListChanged" => true}, fn _event -> :ok end)
+  end
+
+  test "delivers a modern acknowledgement and events before the stream ends" do
+    owner = self()
+    requested = %{"toolsListChanged" => true}
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "server/discover", "id" => id} ->
+          json(conn, id, %{
+            "supportedVersions" => ["2026-07-28"],
+            "capabilities" => %{"tools" => %{"listChanged" => true}}
+          })
+
+        conn, %{"method" => "subscriptions/listen", "params" => params, "id" => id} ->
+          assert params["notifications"] == requested
+          assert get_req_header(conn, "mcp-method") == ["subscriptions/listen"]
+          conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
+          meta = %{"io.modelcontextprotocol/subscriptionId" => id}
+
+          {:ok, conn} =
+            chunk(
+              conn,
+              event("notifications/subscriptions/acknowledged", %{
+                "notifications" => requested,
+                "_meta" => meta
+              })
+            )
+
+          {:ok, conn} = chunk(conn, event("notifications/tools/list_changed", %{"_meta" => meta}))
+
+          {:ok, conn} =
+            chunk(
+              conn,
+              "data: #{Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => %{}})}\n\n"
+            )
+
+          conn
+      end)
+
+    assert {:ok, client} = Client.connect(url)
+
+    assert {:ok, subscription} =
+             Client.subscribe(client, requested, &send(owner, {:event, &1}))
+
+    assert_receive {:event, %{"method" => "notifications/subscriptions/acknowledged"}}
+    assert_receive {:event, %{"method" => "notifications/tools/list_changed"}}
+    assert {:ok, %{}} = Client.await(subscription)
+  end
+
+  test "modern subscriptions keep a timeout before acknowledgement" do
+    url =
+      endpoint(fn
+        conn, %{"method" => "server/discover", "id" => id} ->
+          json(conn, id, %{
+            "supportedVersions" => ["2026-07-28"],
+            "capabilities" => %{"tools" => %{"listChanged" => true}}
+          })
+
+        conn, %{"method" => "subscriptions/listen"} ->
+          conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
+          {:ok, conn} = chunk(conn, ": ping\n\n")
+
+          receive do
+            :stop -> conn
+          after
+            500 -> conn
+          end
+      end)
+
+    assert {:ok, client} = Client.connect(url, timeout: 100)
+
+    assert {:ok, subscription} =
+             Client.subscribe(client, %{"toolsListChanged" => true}, fn _event -> :ok end)
+
+    assert {:error, :timeout} = Client.await(subscription)
+  end
+
+  test "legacy setup cleans up once if the owner dies during a later registration" do
+    test_process = self()
+
+    url =
+      endpoint(fn conn, request ->
+        case request do
+          %{"method" => "initialize", "id" => id} ->
+            put_resp_header(conn, "mcp-session-id", "owned-session")
+            |> json(id, %{
+              "protocolVersion" => "2025-11-25",
+              "capabilities" => %{"resources" => %{"subscribe" => true}}
+            })
+
+          %{"method" => "notifications/initialized"} ->
+            send_resp(conn, 202, "")
+
+          %{"method" => "resources/subscribe", "id" => id, "params" => %{"uri" => "test://first"}} ->
+            json(conn, id, %{})
+
+          %{
+            "method" => "resources/subscribe",
+            "id" => id,
+            "params" => %{"uri" => "test://second"}
+          } ->
+            send(test_process, {:registering, self()})
+
+            receive do
+              :finish_registering -> json(conn, id, %{})
+            after
+              2_000 -> send_resp(conn, 500, "")
+            end
+
+          %{"method" => "resources/unsubscribe", "id" => id, "params" => %{"uri" => uri}} ->
+            send(test_process, {:unregistered, uri})
+            json(conn, id, %{})
+        end
+      end)
+
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+    filter = %{"resourceSubscriptions" => ["test://first", "test://second"]}
+
+    owner =
+      spawn(fn ->
+        assert {:ok, operation} = Client.subscribe(client, filter, fn _event -> :ok end)
+        send(test_process, {:subscription, operation})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    assert_receive {:registering, handler}, 1_000
+    assert_receive {:subscription, operation}
+    assert {:error, :await_timeout} = Client.await(operation, 0)
+    owner_monitor = Process.monitor(owner)
+    send(owner, :stop)
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :normal}
+    send(handler, :finish_registering)
+    assert_receive {:unregistered, "test://first"}, 1_000
+    assert_receive {:unregistered, "test://second"}, 1_000
+    refute_receive {:unregistered, _}, 100
+  end
+
+  test "legacy cancel reports an unsubscribe failure" do
+    owner = self()
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "initialize", "id" => id} ->
+          put_resp_header(conn, "mcp-session-id", "failed-cleanup")
+          |> json(id, %{
+            "protocolVersion" => "2025-11-25",
+            "capabilities" => %{"resources" => %{"subscribe" => true}}
+          })
+
+        conn, %{"method" => "notifications/initialized"} ->
+          send_resp(conn, 202, "")
+
+        conn, %{"method" => "resources/subscribe", "id" => id} ->
+          json(conn, id, %{})
+
+        conn, %{"method" => "resources/unsubscribe"} ->
+          send_resp(conn, 500, "")
+
+        conn, nil ->
+          conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
+          {:ok, conn} = chunk(conn, ": open\n\n")
+
+          receive do
+            :stop -> conn
+          after
+            500 -> conn
+          end
+      end)
+
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+    filter = %{"resourceSubscriptions" => ["test://watched"]}
+
+    assert {:ok, subscription} =
+             Client.subscribe(client, filter, fn _event -> :ok end,
+               on_ready: fn _filter -> send(owner, :ready) end
+             )
+
+    assert_receive :ready, 1_000
+    assert {:error, {:operation_cleanup_failed, {:http, 500}}} = Client.cancel(subscription)
+    assert {:error, {:operation_cleanup_failed, {:http, 500}}} = Client.await(subscription)
+  end
+
+  test "legacy setup rolls back a subscribe whose response cannot be decoded" do
+    owner = self()
+
+    url =
+      endpoint(fn
+        conn, %{"method" => "initialize", "id" => id} ->
+          put_resp_header(conn, "mcp-session-id", "uncertain-registration")
+          |> json(id, %{
+            "protocolVersion" => "2025-11-25",
+            "capabilities" => %{"resources" => %{"subscribe" => true}}
+          })
+
+        conn, %{"method" => "notifications/initialized"} ->
+          send_resp(conn, 202, "")
+
+        conn, %{"method" => "resources/subscribe"} ->
+          send_resp(conn, 200, "lost acknowledgement")
+
+        conn, %{"method" => "resources/unsubscribe", "id" => id, "params" => %{"uri" => uri}} ->
+          send(owner, {:unregistered, uri})
+          json(conn, id, %{})
+      end)
+
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-11-25")
+
+    assert {:ok, operation} =
+             Client.subscribe(
+               client,
+               %{"resourceSubscriptions" => ["test://watched"]},
+               fn _event -> :ok end
+             )
+
+    assert {:error, {:http, 200}} = Client.await(operation)
+    assert_received {:unregistered, "test://watched"}
+    refute_received {:unregistered, _}
+  end
+
+  defp endpoint(handler) do
+    plug = fn
+      %{method: "GET"} = conn, _opts ->
+        handler.(conn, nil)
+
+      conn, _opts ->
+        {:ok, body, conn} = read_body(conn)
+        handler.(conn, Jason.decode!(body))
+    end
+
+    server =
+      start_supervised!({Bandit, plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+
+    {:ok, {{127, 0, 0, 1}, port}} = ThousandIsland.listener_info(server)
+    "http://127.0.0.1:#{port}/mcp"
+  end
+
+  defp json(conn, id, result) do
+    message = Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => result})
+    conn |> put_resp_content_type("application/json") |> send_resp(200, message)
+  end
+
+  defp event(method, params) do
+    "data: #{Jason.encode!(%{"jsonrpc" => "2.0", "method" => method, "params" => params})}\n\n"
+  end
+end

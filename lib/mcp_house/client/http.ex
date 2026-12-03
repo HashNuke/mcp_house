@@ -19,7 +19,11 @@ defmodule McpHouse.Client.HTTP do
       resume: Keyword.get(opts, :resume, false),
       notify: Keyword.get(opts, :on_notification),
       authorize: Keyword.get(opts, :authorize),
-      dispatched: Keyword.get(opts, :on_dispatched)
+      dispatched: Keyword.get(opts, :on_dispatched),
+      on_open: Keyword.get(opts, :on_open),
+      long_lived: Keyword.get(opts, :long_lived),
+      stream_ready: false,
+      on_closed_before_ack: Keyword.get(opts, :on_closed_before_ack)
     }
 
     send_request(endpoint, method, headers, body, response, deadline, state)
@@ -114,9 +118,12 @@ defmodule McpHouse.Client.HTTP do
   defp path(%URI{path: path, query: query}), do: (path || "/") <> "?" <> query
 
   defp receive_response(conn, ref, id, deadline, state) do
-    remaining = deadline - System.monotonic_time(:millisecond)
+    remaining =
+      if state.stream_ready,
+        do: :infinity,
+        else: deadline - System.monotonic_time(:millisecond)
 
-    if remaining > 0 do
+    if remaining == :infinity or remaining > 0 do
       conn
       |> HTTP.recv(0, remaining)
       |> handle_receive(ref, id, deadline, state)
@@ -180,9 +187,14 @@ defmodule McpHouse.Client.HTTP do
     {_, content_type} = List.keyfind(headers, "content-type", 0, {nil, ""})
 
     case Utils.media_type(content_type) do
-      {:ok, "text", "event-stream", _params} -> {:more, %{state | mode: :sse, headers: headers}}
-      {:ok, "application", "json", _params} -> {:more, %{state | mode: :json, headers: headers}}
-      _ -> {:error, {:http, state.status}}
+      {:ok, "text", "event-stream", _params} ->
+        open_stream(%{state | mode: :sse, headers: headers})
+
+      {:ok, "application", "json", _params} ->
+        {:more, %{state | mode: :json, headers: headers}}
+
+      _ ->
+        {:error, {:http, state.status}}
     end
   end
 
@@ -197,7 +209,7 @@ defmodule McpHouse.Client.HTTP do
       }
 
       case stream_frame(frame.data, id, current) do
-        :continue -> {:cont, {:more, current}}
+        {:more, state} -> {:cont, {:more, state}}
         result -> {:halt, result}
       end
     end)
@@ -215,7 +227,7 @@ defmodule McpHouse.Client.HTTP do
   defp handle_event({:done, ref}, ref, id, %{mode: :json} = state) do
     case decode_message(state.buffer, id, state) do
       {:notification, _message} -> {:error, :invalid_response}
-      result -> result
+      result -> complete_response(result, state)
     end
   end
 
@@ -232,18 +244,49 @@ defmodule McpHouse.Client.HTTP do
 
   defp stream_ended(_state), do: {:error, :incomplete_stream}
 
-  defp stream_frame(data, _id, _state) when data in [nil, ""], do: :continue
+  defp stream_frame(data, _id, state) when data in [nil, ""], do: {:more, state}
 
   defp stream_frame(data, id, state) do
     case decode_message(data, id, state) do
-      {:notification, message} ->
-        if state.notify, do: state.notify.(message)
-        :continue
-
-      result ->
-        result
+      {:notification, message} -> notify(message, state)
+      result -> complete_response(result, state)
     end
   end
+
+  defp notify(message, %{notify: {handler, context}} = state) do
+    case handler.(message, context) do
+      {:ok, context} ->
+        {:more,
+         %{state | notify: {handler, context}, stream_ready: state.long_lived == :after_ack}}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp notify(message, state) do
+    if state.notify, do: state.notify.(message)
+    {:more, state}
+  end
+
+  defp open_stream(%{status: status, long_lived: mode})
+       when mode in [:sse, :after_ack] and status not in 200..299,
+       do: {:error, {:http, status}}
+
+  defp open_stream(state) do
+    if state.on_open, do: state.on_open.()
+    {:more, %{state | stream_ready: state.long_lived == :sse}}
+  end
+
+  defp complete_response(
+         {:ok, _result, _headers} = result,
+         %{long_lived: :after_ack, stream_ready: false} = state
+       ) do
+    if state.on_closed_before_ack, do: state.on_closed_before_ack.(%{})
+    result
+  end
+
+  defp complete_response(result, _state), do: result
 
   defp decode_message(data, id, %{status: status, headers: headers}) do
     case Jason.decode(data) do

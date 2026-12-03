@@ -12,6 +12,7 @@ defmodule McpHouse.Client do
   alias McpHouse.Client.OAuth
   alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
+  alias McpHouse.Client.Subscription
   alias McpHouse.Client.ToolHeaders
 
   @revision "2026-07-28"
@@ -32,7 +33,9 @@ defmodule McpHouse.Client do
     :bearer_token,
     :request_id,
     :on_notification,
-    :on_dispatched
+    :on_dispatched,
+    :stream_options,
+    :connection_ref
   ]
 
   @doc """
@@ -90,7 +93,8 @@ defmodule McpHouse.Client do
       timeout: Keyword.get(opts, :timeout, 30_000),
       client_info:
         Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"}),
-      bearer_token: Keyword.get(opts, :bearer_token)
+      bearer_token: Keyword.get(opts, :bearer_token),
+      connection_ref: make_ref()
     }
   end
 
@@ -210,6 +214,137 @@ defmodule McpHouse.Client do
           result
       end
     end
+  end
+
+  @doc """
+  Opens a Streamable HTTP subscription and delivers matching notification maps
+  to a callback. The on_ready option receives the supported filter once the
+  stream is open. Close the returned operation with cancel/1.
+
+  Open one subscription per session on 2025-11-25.
+  """
+  def subscribe(%__MODULE__{endpoint: %URI{}} = client, filter, on_event, opts \\ [])
+      when is_map(filter) and is_function(on_event, 1) do
+    with {:ok, filter} <- Subscription.supported(filter, client.capabilities) do
+      start_subscription(client, filter, on_event, Keyword.get(opts, :on_ready))
+    end
+  end
+
+  defp start_subscription(%{protocol_version: @revision} = client, filter, on_event, ready) do
+    id = System.unique_integer([:positive])
+
+    handler = &Subscription.modern_event(&1, &2, id, on_event, ready)
+
+    operation =
+      Operation.start(
+        fn ->
+          params = %{"notifications" => filter}
+          {params, headers} = request_metadata(client, "subscriptions/listen", params, [], %{})
+
+          receiver = %{
+            client
+            | on_notification: {handler, {:awaiting_ack, filter}},
+              stream_options: [long_lived: :after_ack, on_closed_before_ack: ready]
+          }
+
+          case post(receiver, "subscriptions/listen", params, headers, id) do
+            {:ok, result, _headers} -> {:ok, result}
+            error -> error
+          end
+        end,
+        fn -> :ok end
+      )
+
+    {:ok, operation}
+  end
+
+  defp start_subscription(
+         %{protocol_version: @handshake_revision} = client,
+         filter,
+         on_event,
+         ready
+       ) do
+    key = {client.endpoint, client.session_id || client.connection_ref}
+    uris = filter["resourceSubscriptions"] || []
+
+    acquire = fn -> lease_legacy_subscription(key) end
+
+    setup = &setup_legacy_subscription(client, filter, on_event, ready, uris, &1)
+    {:ok, Operation.start_setup(acquire, setup)}
+  end
+
+  defp setup_legacy_subscription(client, filter, on_event, ready, uris, continue?) do
+    with :ok <- register_resources(client, uris, [], continue?) do
+      run = fn -> legacy_notification_stream(client, filter, on_event, ready) end
+      {:ok, run, fn -> unregister_resources(client, uris) end}
+    end
+  end
+
+  defp lease_legacy_subscription(key) do
+    case Registry.register(McpHouse.Client.Subscriptions, key, nil) do
+      {:ok, _owner} ->
+        {:ok, fn -> Registry.unregister(McpHouse.Client.Subscriptions, key) end}
+
+      {:error, {:already_registered, _owner}} ->
+        {:error, :subscription_already_open}
+    end
+  end
+
+  defp legacy_notification_stream(client, filter, on_event, ready) do
+    receiver = %{
+      client
+      | on_notification: &Subscription.legacy_event(&1, filter, on_event),
+        stream_options: [long_lived: :sse, on_open: fn -> if ready, do: ready.(filter) end]
+    }
+
+    headers = [{"accept", "text/event-stream"} | session_headers(client)]
+    http_exchange(receiver, "GET", headers, nil, :subscription)
+  end
+
+  defp register_resources(_client, [], _registered, _continue?), do: :ok
+
+  defp register_resources(client, [uri | rest], registered, continue?) do
+    with true <- continue?.(),
+         {:ok, _result} <- resource_registration(client, "resources/subscribe", uri) do
+      register_resources(client, rest, [uri | registered], continue?)
+    else
+      false ->
+        rollback_registration(client, registered, {:error, :cancelled})
+
+      {:error, reason} = error ->
+        possibly_registered =
+          if uncertain_registration?(reason), do: [uri | registered], else: registered
+
+        rollback_registration(client, possibly_registered, error)
+    end
+  end
+
+  defp uncertain_registration?({:transport, _reason}), do: true
+  defp uncertain_registration?({:http, status}), do: status in 200..299
+
+  defp uncertain_registration?(reason),
+    do: reason in [:timeout, :invalid_response, :incomplete_stream]
+
+  defp rollback_registration(client, registered, error) do
+    case unregister_resources(client, registered) do
+      :ok -> error
+      {:error, reason} -> {:error, {:operation_cleanup_failed, reason}}
+    end
+  end
+
+  defp unregister_resources(client, uris) do
+    Enum.reduce(uris, :ok, fn uri, previous ->
+      case resource_registration(client, "resources/unsubscribe", uri) do
+        {:ok, _result} -> previous
+        error -> error
+      end
+    end)
+  end
+
+  defp resource_registration(client, method, uri) do
+    request(client, method, %{"uri" => uri}, [], %{})
+  rescue
+    _error -> {:error, :resource_registration_failed}
   end
 
   @doc """
@@ -526,6 +661,15 @@ defmodule McpHouse.Client do
     do: http_exchange(client, "POST", headers, body, response)
 
   defp http_exchange(client, method, headers, body, response) do
+    opts = [
+      authorize: fn -> bearer_headers(client) end,
+      on_notification: client.on_notification,
+      on_dispatched: client.on_dispatched,
+      resume:
+        method == "POST" and is_integer(response) and
+          client.protocol_version == @handshake_revision
+    ]
+
     HTTP.exchange(
       client.endpoint,
       method,
@@ -533,12 +677,7 @@ defmodule McpHouse.Client do
       body,
       response,
       client.timeout,
-      authorize: fn -> bearer_headers(client) end,
-      on_notification: client.on_notification,
-      on_dispatched: client.on_dispatched,
-      resume:
-        method == "POST" and is_integer(response) and
-          client.protocol_version == @handshake_revision
+      Keyword.merge(opts, client.stream_options || [])
     )
   end
 
