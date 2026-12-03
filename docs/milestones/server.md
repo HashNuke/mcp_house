@@ -7,7 +7,7 @@ independently of the Elixir client. [Transport specification](https://modelconte
 
 ## Start with the reference client
 
-Use the sibling checkout `../mcp-python-sdk` at tag `v2.3.0`. Read
+Use the local checkout `vendor/mcp-python-sdk` at tag `v2.3.0`. Read
 `src/mcp/client/_probe.py` alongside the client implementation. Its automatic
 discovery probe can fall back to a legacy handshake, so the acceptance test
 should record the negotiated revision and assert that discovery succeeded on
