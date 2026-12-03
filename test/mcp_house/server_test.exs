@@ -15,6 +15,7 @@ defmodule McpHouse.ServerTest do
 
       case args["text"] do
         "fail" -> {:error, "Unavailable"}
+        "bytes" -> {:ok, <<255>>}
         "raise" -> raise "private detail"
         text -> {:ok, text}
       end
@@ -139,5 +140,65 @@ defmodule McpHouse.ServerTest do
     end
 
     refute_received {:called, _, _}
+  end
+
+  test "requires an Accept header and a well formed notification", %{opts: opts} do
+    assert %{status: 406} = call("hi") |> delete_req_header("accept") |> Server.call(opts)
+    body = ~s({"jsonrpc":"2.0","method":"notifications/cancelled","params":[]})
+    conn = Plug.Test.conn(:post, "/mcp", body)
+    assert %{status: 400} = Server.call(%{conn | req_headers: call("hi").req_headers}, opts)
+  end
+
+  test "compares decoded header values and integer arguments without loss of precision" do
+    schema = %{
+      "type" => "object",
+      "properties" => %{"count" => %{"type" => "integer", "x-mcp-header" => "count"}}
+    }
+
+    opts =
+      Server.init(
+        name: "demo",
+        version: "1",
+        tools: [
+          %{
+            name: "count",
+            description: "Count",
+            input_schema: schema,
+            handler: fn _, _ -> {:ok, "yes"} end
+          }
+        ]
+      )
+
+    for {count, header} <- [
+          {42.0, "42.0"},
+          {42, "42.000"},
+          {9_007_199_254_740_993, "9007199254740993"}
+        ] do
+      conn =
+        request("tools/call", %{"name" => "count", "arguments" => %{"count" => count}}, %{
+          "mcp-name" => "=?base64?Y291bnQ=?=",
+          "mcp-param-count" => header
+        })
+
+      assert {200, %{"result" => %{"isError" => false}}} = result(conn, opts)
+    end
+  end
+
+  test "halts the host pipeline and contains non-text handler returns", %{opts: opts} do
+    assert %{halted: true, status: 200} = Server.call(call("hi"), opts)
+
+    assert %{halted: true, status: 403} =
+             Server.call(put_req_header(call("hi"), "origin", "null"), opts)
+
+    assert {500, %{"error" => %{"code" => -32_603}}} = result(call("bytes"), opts)
+  end
+
+  test "error replies retain the adapter state after consuming the body", %{opts: opts} do
+    for raw <- ["bad json", "{}"] do
+      conn = Plug.Test.conn(:post, "/mcp", raw)
+      response = Server.call(%{conn | req_headers: call("hi").req_headers}, opts)
+      assert response.status == 400
+      assert {:ok, "", _} = read_body(response)
+    end
   end
 end

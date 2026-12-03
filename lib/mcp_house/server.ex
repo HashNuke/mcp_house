@@ -14,7 +14,7 @@ defmodule McpHouse.Server do
   """
   @behaviour Plug
   import Plug.Conn
-  alias McpHouse.Client.ToolHeaders
+  alias McpHouse.Server.Headers
   alias McpHouse.Server.Transport
 
   @revision "2026-07-28"
@@ -45,16 +45,20 @@ defmodule McpHouse.Server do
          handler: handler
        })
        when is_binary(name) and is_binary(desc) and is_function(handler, 2) do
-    case ToolHeaders.annotations(schema) do
-      {:ok, _} -> {name, %{schema: schema, validator: JSV.build!(schema), handler: handler}}
-      {:error, reason} -> raise ArgumentError, "invalid header annotation on #{name}: #{reason}"
-    end
+    {name, %{headers: Headers.compile(schema), validator: JSV.build!(schema), handler: handler}}
   end
 
   @impl true
   def call(conn, opts) do
-    with {:ok, conn, body} <- Transport.read(conn, opts.origins),
-         {:ok, id, method, params} <- Transport.request(conn, body) do
+    case Transport.read(conn, opts.origins) do
+      {:ok, conn, body} -> serve(conn, opts, body)
+      {:sent, conn} -> conn
+      {:parse_error, conn} -> error(conn, nil, 400, -32_700, "Parse error")
+    end
+  end
+
+  defp serve(conn, opts, body) do
+    with {:ok, id, method, params} <- Transport.request(conn, body) do
       case dispatch(method, params, conn, opts) do
         {:ok, result} ->
           json(conn, 200, %{
@@ -104,7 +108,7 @@ defmodule McpHouse.Server do
 
     with true <- is_map(args),
          {:ok, tool} <- Map.fetch(opts.tools, name),
-         :ok <- Transport.tool_headers(conn, tool.schema, args) do
+         :ok <- Headers.validate(conn, tool.headers, args) do
       case JSV.validate(args, tool.validator) do
         {:ok, _} -> invoke(tool.handler, args, conn)
         {:error, _} -> tool_result("Invalid tool arguments", true)
@@ -133,13 +137,19 @@ defmodule McpHouse.Server do
   defp invalid_params, do: {:error, 400, -32_602, "Invalid request parameters"}
   defp internal_error, do: {:error, 500, -32_603, "Internal error"}
 
-  defp tool_result(text, failed),
-    do: {:ok, %{content: [%{type: "text", text: text}], isError: failed}}
+  defp tool_result(text, failed) do
+    if String.valid?(text),
+      do: {:ok, %{content: [%{type: "text", text: text}], isError: failed}},
+      else: internal_error()
+  end
 
   defp error(conn, id, status, code, msg),
     do: json(conn, status, %{jsonrpc: "2.0", id: id, error: %{code: code, message: msg}})
 
   defp json(conn, status, body),
     do:
-      conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(body))
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(status, Jason.encode!(body))
+      |> halt()
 end

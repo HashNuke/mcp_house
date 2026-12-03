@@ -1,7 +1,7 @@
 defmodule McpHouse.Server.Transport do
   @moduledoc false
   import Plug.Conn
-  alias McpHouse.Client.ToolHeaders
+  alias McpHouse.Server.Headers
   alias Plug.Conn.Utils
   @revision "2026-07-28"
   @version_key "io.modelcontextprotocol/protocolVersion"
@@ -20,11 +20,9 @@ defmodule McpHouse.Server.Transport do
   defp permitted_origin?([], _), do: true
   defp permitted_origin?([origin], allowed), do: origin in allowed
   defp permitted_origin?(_, _), do: false
-  defp reject(conn, status), do: {:sent, send_resp(conn, status, "")}
+  defp reject(conn, status), do: {:sent, halt(send_resp(conn, status, ""))}
   defp json_type?([type]), do: match?({:ok, "application", "json", _}, Utils.media_type(type))
   defp json_type?(_), do: false
-
-  defp accepts_json?([]), do: true
 
   defp accepts_json?(headers) do
     headers
@@ -56,7 +54,7 @@ defmodule McpHouse.Server.Transport do
       {:ok, raw, conn} ->
         case Jason.decode(raw) do
           {:ok, body} -> {:ok, conn, body}
-          _ -> {:error, nil, 400, -32_700, "Parse error"}
+          _ -> {:parse_error, conn}
         end
 
       {:more, _, conn} ->
@@ -76,7 +74,7 @@ defmodule McpHouse.Server.Transport do
         route(conn, id, method, Map.get(body, "params"))
 
       :error ->
-        notification(conn)
+        notification(conn, Map.get(body, "params"))
 
       _ ->
         invalid()
@@ -89,7 +87,9 @@ defmodule McpHouse.Server.Transport do
     do:
       {:error, nil, 400, -32_600, "Body must be a single JSON-RPC request or notification object"}
 
-  defp notification(conn) do
+  defp notification(_conn, params) when not is_map(params) and not is_nil(params), do: invalid()
+
+  defp notification(conn, _params) do
     case get_req_header(conn, "mcp-protocol-version") do
       [@revision] -> reject(conn, 202)
       [version] -> {:version, nil, version}
@@ -105,6 +105,9 @@ defmodule McpHouse.Server.Transport do
        )
        when is_map(caps) do
     cond do
+      Headers.duplicated?(conn) ->
+        {:error, id, 400, -32_020, "Routing header appears more than once"}
+
       get_req_header(conn, "mcp-protocol-version") != [version] or
         get_req_header(conn, "mcp-method") != [method] or not name_matches?(conn, method, params) ->
         {:error, id, 400, -32_020, "Routing headers do not match request"}
@@ -121,19 +124,7 @@ defmodule McpHouse.Server.Transport do
     do: {:error, id, 400, -32_602, "Request requires #{@version_key} and #{@caps_key}"}
 
   defp name_matches?(conn, "tools/call", %{"name" => name}) when is_binary(name),
-    do: get_req_header(conn, "mcp-name") == [ToolHeaders.encode_value(name)]
+    do: Enum.map(get_req_header(conn, "mcp-name"), &Headers.decode/1) == [name]
 
   defp name_matches?(_, _, _), do: true
-
-  def tool_headers(conn, schema, args) do
-    actual =
-      Enum.filter(conn.req_headers, fn {name, _} -> String.starts_with?(name, "mcp-param-") end)
-
-    with {:ok, expected} <- ToolHeaders.for_arguments(schema, Jason.encode!(args)),
-         true <- Enum.sort(expected) == Enum.sort(actual) do
-      :ok
-    else
-      _ -> {:error, 400, -32_020, "Tool argument headers do not match request"}
-    end
-  end
 end
