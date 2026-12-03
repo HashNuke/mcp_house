@@ -2,6 +2,7 @@ defmodule McpHouse.ClientStdioTest do
   use ExUnit.Case, async: true
 
   alias McpHouse.Client
+  alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
 
   test "assembles split messages and keeps stderr out of the protocol" do
@@ -74,7 +75,7 @@ defmodule McpHouse.ClientStdioTest do
 
     try do
       operation = Client.start_tool_call(client, "must_not_execute", %{})
-      assert dispatch_queued?(transport, 100)
+      assert queued_messages?(transport, 1, 100)
       assert :ok = Client.cancel(operation)
       assert {:error, :cancelled} = Client.await(operation)
     after
@@ -85,16 +86,127 @@ defmodule McpHouse.ClientStdioTest do
     assert :ok = Stdio.close(transport)
   end
 
-  defp dispatch_queued?(_transport, 0), do: false
+  test "a cancelled server request stops its outstanding callback" do
+    owner = self()
 
-  defp dispatch_queued?(transport, attempts) do
-    case Process.info(transport, :message_queue_len) do
-      {:message_queue_len, length} when length > 0 ->
+    script = """
+    IFS= read -r call
+    printf '%s\\n' '{"jsonrpc":"2.0","id":"peer-input","method":"elicitation/create","params":{}}'
+    IFS= read -r signal
+    printf '%s\\n' '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"peer-input"}}'
+    printf '%s\\n' '{"jsonrpc":"2.0","id":9,"result":{"ok":true}}'
+    IFS= read -r done
+    """
+
+    assert {:ok, transport} = Stdio.start(System.find_executable("sh"), ["-c", script])
+
+    assert :ok =
+             Stdio.handle_peer_requests(transport, fn _message ->
+               send(owner, {:input_callback, self()})
+
+               receive do
+                 :answer -> {:ok, "{}"}
+               end
+             end)
+
+    operation = Task.async(fn -> Stdio.exchange(transport, "{}", 9, 2_000) end)
+    assert_receive {:input_callback, callback}, 1_000
+    monitor = Process.monitor(callback)
+    assert :ok = Stdio.exchange(transport, "{}", :notification, 1_000)
+    assert_receive {:DOWN, ^monitor, :process, ^callback, :killed}, 1_000
+    assert {:ok, %{"ok" => true}, []} = Task.await(operation)
+    assert :ok = Stdio.close(transport)
+  end
+
+  test "stdio remains usable when cancel wins as the next leg tries to dispatch" do
+    owner = self()
+
+    script = """
+    IFS= read -r first
+    printf '%s\\n' '{"jsonrpc":"2.0","id":9,"result":{}}'
+    IFS= read -r cancellation
+    IFS= read -r next
+    printf '%s\\n' '{"jsonrpc":"2.0","id":11,"result":{"alive":true}}'
+    IFS= read -r closed
+    """
+
+    assert {:ok, transport} = Stdio.start(System.find_executable("sh"), ["-c", script])
+
+    operation =
+      Operation.start(
+        fn armed ->
+          {:ok, %{}, []} = Stdio.exchange(transport, "{}", 9, 2_000, nil, armed)
+          send(owner, {:first_leg, self()})
+
+          receive do
+            :next_leg -> Stdio.exchange(transport, "{}", 10, 2_000, nil, armed)
+          end
+        end,
+        fn id ->
+          send(owner, {:cancelled_id, id})
+          Stdio.exchange(transport, "{}", :notification, 1_000)
+        end,
+        :serialized
+      )
+
+    assert_receive {:first_leg, worker}, 1_000
+    :ok = :sys.suspend(operation.server)
+
+    cancel =
+      try do
+        cancelling = Task.async(fn -> Client.cancel(operation) end)
+        assert queued_messages?(operation.server, 1, 100)
+        send(worker, :next_leg)
+        assert queued_messages?(operation.server, 2, 100)
+        cancelling
+      after
+        :ok = :sys.resume(operation.server)
+      end
+
+    assert :ok = Task.await(cancel, 1_000)
+    assert_received {:cancelled_id, 9}
+    assert {:error, :cancelled} = Client.await(operation)
+    assert {:ok, %{"alive" => true}, []} = Stdio.exchange(transport, "{}", 11, 1_000)
+    assert :ok = Stdio.close(transport)
+  end
+
+  test "stdio transport failure during protocol cancellation completes the operation" do
+    owner = self()
+    assert {:ok, transport} = Stdio.start(System.find_executable("cat"), [])
+
+    operation =
+      Operation.start(
+        fn armed ->
+          :ok = armed.(9)
+          send(owner, :armed)
+
+          receive do
+            :finish -> :ok
+          end
+        end,
+        fn _id -> Stdio.exchange(transport, "{}", :notification, 1_000) end,
+        :serialized
+      )
+
+    assert_receive :armed, 1_000
+    :ok = :sys.suspend(transport)
+    cancel = Task.async(fn -> Client.cancel(operation) end)
+    assert queued_messages?(transport, 1, 100)
+    Process.exit(transport, :kill)
+    assert {:error, {:cancel_failed, _reason}} = Task.await(cancel, 1_000)
+    assert {:error, :cancelled} = Client.await(operation)
+  end
+
+  defp queued_messages?(_process, _minimum, 0), do: false
+
+  defp queued_messages?(process, minimum, attempts) do
+    case Process.info(process, :message_queue_len) do
+      {:message_queue_len, length} when length >= minimum ->
         true
 
       _ ->
         Process.sleep(5)
-        dispatch_queued?(transport, attempts - 1)
+        queued_messages?(process, minimum, attempts - 1)
     end
   end
 end

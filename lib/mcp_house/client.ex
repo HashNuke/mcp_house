@@ -8,6 +8,7 @@ defmodule McpHouse.Client do
 
   require Logger
 
+  alias McpHouse.Client.Elicitation
   alias McpHouse.Client.HTTP
   alias McpHouse.Client.OAuth
   alias McpHouse.Client.Operation
@@ -35,7 +36,9 @@ defmodule McpHouse.Client do
     :on_notification,
     :on_dispatched,
     :stream_options,
-    :connection_ref
+    :connection_ref,
+    :on_elicitation,
+    :input_max_rounds
   ]
 
   @doc """
@@ -51,6 +54,11 @@ defmodule McpHouse.Client do
 
   For a protected HTTP endpoint, pass a token or zero-arity token provider
   as :bearer_token. A provider supplies the current token on each request.
+
+  Set :on_elicitation to a unary handler that accepts the server's request
+  parameters and returns a map with action accept, decline, or cancel.
+  Include content in an accepted form answer. Set :input_max_rounds to
+  limit modern continuations (default 10).
   """
   def connect(url, opts \\ []) when is_binary(url) do
     with {:ok, endpoint} <- parse_endpoint(url) do
@@ -76,16 +84,25 @@ defmodule McpHouse.Client do
     with {:ok, transport} <- Stdio.start(path, arguments) do
       client = new_client({:stdio, transport}, opts)
 
-      case connect_revision(client, Keyword.get(opts, :protocol_version, :auto)) do
-        {:ok, _client} = result ->
-          result
-
+      with {:ok, client} <- connect_revision(client, Keyword.get(opts, :protocol_version, :auto)),
+           :ok <- install_stdio_handler(client, transport) do
+        {:ok, client}
+      else
         error ->
           Stdio.close(transport)
           error
       end
     end
   end
+
+  defp install_stdio_handler(%{protocol_version: @handshake_revision} = client, transport) do
+    Stdio.handle_peer_requests(
+      transport,
+      &Elicitation.encode_legacy_reply(&1, client.on_elicitation)
+    )
+  end
+
+  defp install_stdio_handler(_client, _transport), do: :ok
 
   defp new_client(endpoint, opts) do
     %__MODULE__{
@@ -94,7 +111,9 @@ defmodule McpHouse.Client do
       client_info:
         Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"}),
       bearer_token: Keyword.get(opts, :bearer_token),
-      connection_ref: make_ref()
+      connection_ref: make_ref(),
+      on_elicitation: Keyword.get(opts, :on_elicitation),
+      input_max_rounds: Keyword.get(opts, :input_max_rounds, 10)
     }
   end
 
@@ -361,7 +380,7 @@ defmodule McpHouse.Client do
       fn dispatched ->
         call_tool(%{client | on_dispatched: dispatched}, tool, arguments, opts)
       end,
-      fn -> notify_cancelled(client) end,
+      fn id -> notify_cancelled(%{client | request_id: id}) end,
       dispatch_order
     )
   end
@@ -526,7 +545,7 @@ defmodule McpHouse.Client do
     params = %{
       "protocolVersion" => @handshake_revision,
       "clientInfo" => client.client_info,
-      "capabilities" => %{}
+      "capabilities" => Elicitation.capabilities(client.on_elicitation)
     }
 
     with {:ok, result, headers} <- post(client, "initialize", params, []),
@@ -590,9 +609,50 @@ defmodule McpHouse.Client do
     {params, headers} = request_metadata(client, method, params, extra_headers, extra_meta)
 
     case post(client, method, params, headers) do
-      {:ok, result, _headers} -> {:ok, result}
-      {:error, {:http, 404}} when not is_nil(client.session_id) -> {:error, :session_expired}
-      error -> error
+      {:ok, result, _headers} ->
+        resolve_input(client, method, params, headers, result, client.input_max_rounds, 50)
+
+      {:error, {:http, 404}} when not is_nil(client.session_id) ->
+        {:error, :session_expired}
+
+      error ->
+        error
+    end
+  end
+
+  defp resolve_input(
+         %{protocol_version: @revision} = client,
+         method,
+         params,
+         headers,
+         %{"resultType" => "input_required"} = result,
+         rounds,
+         delay
+       )
+       when method in ["tools/call", "prompts/get", "resources/read"] do
+    if is_integer(rounds) and rounds > 0 do
+      continue_input(client, method, params, headers, result, rounds, delay)
+    else
+      {:error, :input_round_limit}
+    end
+  end
+
+  defp resolve_input(_client, _method, _params, _headers, result, _rounds, _delay),
+    do: {:ok, result}
+
+  defp continue_input(client, method, params, headers, result, rounds, delay) do
+    with {:ok, continuation, state_only?} <-
+           Elicitation.continuation(result, client.on_elicitation) do
+      if state_only?, do: Process.sleep(delay)
+      delay = if state_only?, do: min(delay * 2, 250), else: 50
+
+      case post(%{client | request_id: nil}, method, Map.merge(params, continuation), headers) do
+        {:ok, result, _headers} ->
+          resolve_input(client, method, params, headers, result, rounds - 1, delay)
+
+        error ->
+          rpc_error(error)
+      end
     end
   end
 
@@ -606,7 +666,7 @@ defmodule McpHouse.Client do
       Map.merge(extra_meta, %{
         (@meta_prefix <> "protocolVersion") => @revision,
         (@meta_prefix <> "clientInfo") => client.client_info,
-        (@meta_prefix <> "clientCapabilities") => %{}
+        (@meta_prefix <> "clientCapabilities") => Elicitation.capabilities(client.on_elicitation)
       })
 
     {Map.put(params, "_meta", meta), [{"mcp-method", method} | extra_headers]}
@@ -660,10 +720,26 @@ defmodule McpHouse.Client do
   defp exchange(client, headers, body, response),
     do: http_exchange(client, "POST", headers, body, response)
 
+  defp server_request_handler(%{protocol_version: @handshake_revision} = client) do
+    fn request ->
+      headers = [
+        {"accept", "application/json, text/event-stream"},
+        {"content-type", "application/json"} | session_headers(client)
+      ]
+
+      with {:ok, body} <- Elicitation.encode_legacy_reply(request, client.on_elicitation) do
+        http_exchange(client, "POST", headers, body, :notification)
+      end
+    end
+  end
+
+  defp server_request_handler(_client), do: nil
+
   defp http_exchange(client, method, headers, body, response) do
     opts = [
       authorize: fn -> bearer_headers(client) end,
       on_notification: client.on_notification,
+      on_request: server_request_handler(client),
       on_dispatched: client.on_dispatched,
       resume:
         method == "POST" and is_integer(response) and

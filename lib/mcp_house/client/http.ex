@@ -18,6 +18,7 @@ defmodule McpHouse.Client.HTTP do
       retry: 1_000,
       resume: Keyword.get(opts, :resume, false),
       notify: Keyword.get(opts, :on_notification),
+      handle_request: Keyword.get(opts, :on_request),
       authorize: Keyword.get(opts, :authorize),
       dispatched: Keyword.get(opts, :on_dispatched),
       on_open: Keyword.get(opts, :on_open),
@@ -76,7 +77,7 @@ defmodule McpHouse.Client.HTTP do
         try do
           case HTTP.request(conn, method, path(endpoint), headers, body) do
             {:ok, conn, ref} ->
-              if state.dispatched && method == "POST", do: state.dispatched.()
+              mark_dispatched(state, method, response)
               receive_response(conn, ref, response, deadline, state)
 
             {:error, _conn, error} ->
@@ -90,6 +91,12 @@ defmodule McpHouse.Client.HTTP do
         transport_error(error)
     end
   end
+
+  defp mark_dispatched(%{dispatched: dispatch}, "POST", id)
+       when is_function(dispatch, 1) and is_integer(id),
+       do: dispatch.(id)
+
+  defp mark_dispatched(_state, _method, _response), do: :ok
 
   defp maybe_resume({:resume, event_id, retry}, endpoint, headers, response, deadline, state) do
     if retry < deadline - System.monotonic_time(:millisecond) do
@@ -227,6 +234,7 @@ defmodule McpHouse.Client.HTTP do
   defp handle_event({:done, ref}, ref, id, %{mode: :json} = state) do
     case decode_message(state.buffer, id, state) do
       {:notification, _message} -> {:error, :invalid_response}
+      {:server_request, _message} -> {:error, :invalid_response}
       result -> complete_response(result, state)
     end
   end
@@ -249,9 +257,19 @@ defmodule McpHouse.Client.HTTP do
   defp stream_frame(data, id, state) do
     case decode_message(data, id, state) do
       {:notification, message} -> notify(message, state)
+      {:server_request, message} -> answer_request(message, state)
       result -> complete_response(result, state)
     end
   end
+
+  defp answer_request(message, %{handle_request: handler} = state) when is_function(handler, 1) do
+    case handler.(message) do
+      :ok -> {:more, state}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp answer_request(_message, _state), do: {:error, :invalid_response}
 
   defp notify(message, %{notify: {handler, context}} = state) do
     case handler.(message, context) do
@@ -304,12 +322,18 @@ defmodule McpHouse.Client.HTTP do
         {:ok, result, headers}
 
       {:ok, %{"jsonrpc" => "2.0", "method" => method} = message} when is_binary(method) ->
-        if Map.has_key?(message, "id"),
-          do: {:error, :invalid_response},
-          else: {:notification, message}
+        decode_server_message(message)
 
       _ ->
         {:error, :invalid_response}
+    end
+  end
+
+  defp decode_server_message(message) do
+    case Map.fetch(message, "id") do
+      {:ok, id} when is_integer(id) or is_binary(id) -> {:server_request, message}
+      :error -> {:notification, message}
+      _ -> {:error, :invalid_response}
     end
   end
 

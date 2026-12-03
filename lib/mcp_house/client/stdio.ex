@@ -61,6 +61,13 @@ defmodule McpHouse.Client.Stdio do
     end
   end
 
+  def handle_peer_requests(server, handler) do
+    GenServer.call(server, {:handle_requests, handler})
+  catch
+    :exit, {:noproc, _call} -> {:error, :stdio_closed}
+    :exit, {:normal, _call} -> {:error, :stdio_closed}
+  end
+
   def close(server) do
     GenServer.stop(server)
   catch
@@ -76,7 +83,15 @@ defmodule McpHouse.Client.Stdio do
     case :exec.run_link([executable | arguments], options) do
       {:ok, child, os_pid} ->
         {:ok,
-         %{child: child, os_pid: os_pid, owner: Process.monitor(owner), buffer: "", pending: %{}}}
+         %{
+           child: child,
+           os_pid: os_pid,
+           owner: Process.monitor(owner),
+           buffer: "",
+           pending: %{},
+           request_handler: nil,
+           response_workers: %{}
+         }}
 
       {:error, reason} ->
         {:stop, {:stdio_start, reason}}
@@ -84,13 +99,16 @@ defmodule McpHouse.Client.Stdio do
   end
 
   @impl true
+  def handle_call({:handle_requests, handler}, _from, state),
+    do: {:reply, :ok, %{state | request_handler: handler}}
+
   def handle_call(
         {:exchange, body, response, timeout, recipient, token, dispatched},
         {caller, _tag},
         state
       ) do
     with true <- Process.alive?(caller),
-         :ok <- authorize_dispatch(dispatched),
+         :ok <- authorize_dispatch(dispatched, response),
          :ok <- :exec.send(state.child, body <> "\n") do
       if response == :notification do
         {:reply, :ok, state}
@@ -106,14 +124,14 @@ defmodule McpHouse.Client.Stdio do
     end
   end
 
-  defp authorize_dispatch(nil), do: :ok
-  defp authorize_dispatch(dispatched), do: dispatched.()
+  defp authorize_dispatch(nil, _response), do: :ok
+  defp authorize_dispatch(dispatched, response), do: dispatched.(response)
 
   @impl true
   def handle_info({:stdout, os_pid, data}, %{os_pid: os_pid} = state) do
     {buffer, lines} = List.pop_at(:binary.split(state.buffer <> data, "\n", [:global]), -1)
-    pending = Enum.reduce(lines, state.pending, &deliver/2)
-    {:noreply, %{state | buffer: buffer, pending: pending}}
+    state = Enum.reduce(lines, state, &deliver/2)
+    {:noreply, %{state | buffer: buffer}}
   end
 
   def handle_info({:EXIT, child, status}, %{child: child} = state) do
@@ -124,6 +142,18 @@ defmodule McpHouse.Client.Stdio do
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner: monitor} = state),
     do: {:stop, :normal, state}
 
+  def handle_info({:peer_response, id, worker, {:ok, response}}, state) do
+    if state.response_workers[id] == worker, do: :exec.send(state.child, response <> "\n")
+    {:noreply, state}
+  end
+
+  def handle_info({:peer_response, _id, _worker, {:error, _error}}, state), do: {:noreply, state}
+
+  def handle_info({:DOWN, _monitor, :process, worker, _reason}, state) do
+    workers = Map.reject(state.response_workers, fn {_id, pid} -> pid == worker end)
+    {:noreply, %{state | response_workers: workers}}
+  end
+
   def handle_info({:timeout, id}, state) do
     {:noreply, %{state | pending: reply(state.pending, id, {:error, :timeout})}}
   end
@@ -131,6 +161,7 @@ defmodule McpHouse.Client.Stdio do
   @impl true
   def terminate(_reason, state) do
     finish_pending(state.pending, {:error, :stdio_closed})
+    Enum.each(Map.values(state.response_workers), &Process.exit(&1, :kill))
     if state.child, do: shutdown(state.child)
     :ok
   end
@@ -163,26 +194,58 @@ defmodule McpHouse.Client.Stdio do
 
   defp exit_status(status), do: status
 
-  defp deliver(line, pending) do
+  defp deliver(line, state) do
     case Jason.decode(line) do
       {:ok, %{"jsonrpc" => "2.0", "id" => id, "result" => result}} when is_map(result) ->
-        reply(pending, id, {:ok, result, []})
+        %{state | pending: reply(state.pending, id, {:ok, result, []})}
 
       {:ok, %{"jsonrpc" => "2.0", "id" => id, "error" => error}} when is_map(error) ->
-        reply(pending, id, {:error, {:rpc, error}})
+        %{state | pending: reply(state.pending, id, {:error, {:rpc, error}})}
+
+      {:ok, %{"jsonrpc" => "2.0", "id" => id, "method" => method} = message}
+      when (is_integer(id) or is_binary(id)) and is_binary(method) ->
+        answer_request(state, message)
+
+      {:ok, %{"method" => "notifications/cancelled", "params" => %{"requestId" => id}}} ->
+        cancel_peer_request(state, id)
 
       {:ok,
        %{"method" => "notifications/progress", "params" => %{"progressToken" => token}} = message}
       when not is_nil(token) ->
-        for {_id, {recipient, _timer, ^token}} <- pending do
-          send(recipient, {recipient, {:notification, message}})
-        end
-
-        pending
+        forward_progress(state, message, token)
 
       _ ->
-        pending
+        state
     end
+  end
+
+  defp forward_progress(state, message, token) do
+    for {_id, {recipient, _timer, ^token}} <- state.pending do
+      send(recipient, {recipient, {:notification, message}})
+    end
+
+    state
+  end
+
+  defp answer_request(%{request_handler: nil} = state, _message), do: state
+
+  defp answer_request(state, %{"id" => id} = message) do
+    transport = self()
+    handler = state.request_handler
+
+    {:ok, worker} =
+      Task.Supervisor.start_child(McpHouse.Client.Operations, fn ->
+        send(transport, {:peer_response, id, self(), handler.(message)})
+      end)
+
+    Process.monitor(worker)
+    %{state | response_workers: Map.put(state.response_workers, id, worker)}
+  end
+
+  defp cancel_peer_request(state, id) do
+    {worker, remaining} = Map.pop(state.response_workers, id)
+    if worker, do: Process.exit(worker, :kill)
+    %{state | response_workers: remaining}
   end
 
   defp reply(pending, id, result) do

@@ -73,29 +73,40 @@ defmodule McpHouse.Client.Operation do
       cleanup: nil,
       release: nil,
       phase: :running,
-      setup_stop: nil
+      setup_stop: nil,
+      wire_id: nil,
+      order: :async,
+      cancel_task: nil,
+      cancel_from: nil
     }
   end
 
   defp start_worker(state, run, cancel, order) do
     operation = self()
-    arm = fn -> arm(operation, order) end
+    arm = fn id -> arm(operation, order, id) end
 
     task =
       Task.Supervisor.async_nolink(McpHouse.Client.Operations, fn -> run_operation(run, arm) end)
 
-    %{state | task: task, cancel: cancel, armed: is_function(run, 0), phase: :running}
+    %{
+      state
+      | task: task,
+        cancel: cancel,
+        armed: is_function(run, 0),
+        phase: :running,
+        order: order
+    }
   end
 
-  defp arm(operation, :serialized) do
-    GenServer.call(operation, :arm)
+  defp arm(operation, :serialized, id) do
+    GenServer.call(operation, {:arm, id})
   catch
     :exit, {:noproc, _call} -> :skip
     :exit, {:normal, _call} -> :skip
   end
 
-  defp arm(operation, :async) do
-    send(operation, :operation_dispatched)
+  defp arm(operation, :async, id) do
+    send(operation, {:operation_dispatched, id})
     :ok
   end
 
@@ -116,14 +127,20 @@ defmodule McpHouse.Client.Operation do
     {:noreply, %{state | waiter: {from, timer}}}
   end
 
-  def handle_call(:arm, _from, %{task: nil} = state), do: {:reply, :skip, state}
-  def handle_call(:arm, _from, state), do: {:reply, :ok, %{state | armed: true}}
+  def handle_call({:arm, _id}, _from, %{task: nil} = state), do: {:reply, :skip, state}
+
+  def handle_call({:arm, id}, _from, state),
+    do: {:reply, :ok, %{state | armed: true, wire_id: id}}
 
   def handle_call(:continue_setup, _from, state),
     do: {:reply, is_nil(state.setup_stop), state}
 
   def handle_call(:cancel, _from, %{phase: :setup} = state),
     do: {:reply, :ok, %{state | setup_stop: :cancelled}}
+
+  def handle_call(:cancel, from, %{order: :serialized, task: %Task{}} = state) do
+    cancel_serialized(state, from)
+  end
 
   def handle_call(:cancel, _from, %{task: nil} = state), do: {:reply, :ok, state}
 
@@ -165,6 +182,13 @@ defmodule McpHouse.Client.Operation do
       ),
       do: {:noreply, %{state | owner: nil, setup_stop: :cancelled}}
 
+  def handle_info(
+        {:DOWN, monitor, :process, _pid, _reason},
+        %{owner: monitor, order: :serialized, task: %Task{}} = state
+      ) do
+    cancel_serialized(%{state | owner: nil}, nil)
+  end
+
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner: monitor} = state) do
     if state.task, do: cancel_pending(state)
     {_result, state} = cleanup(state)
@@ -176,15 +200,51 @@ defmodule McpHouse.Client.Operation do
     {:noreply, %{state | waiter: nil}}
   end
 
-  def handle_info(:operation_dispatched, state), do: {:noreply, %{state | armed: true}}
+  def handle_info({ref, outcome}, %{cancel_task: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    finish_serialized_cancel(state, outcome)
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{cancel_task: %Task{ref: ref}} = state) do
+    finish_serialized_cancel(state, {:error, {:cancel_failed, reason}})
+  end
+
+  def handle_info({:operation_dispatched, id}, state),
+    do: {:noreply, %{state | armed: true, wire_id: id}}
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  defp cancel_serialized(state, from) do
+    terminal = stop_worker(state.task)
+
+    if state.armed and terminal == {:error, :cancelled} do
+      start_cancel_task(state, from)
+    else
+      if from, do: GenServer.reply(from, :ok)
+      finish(state, terminal)
+    end
+  end
+
+  defp start_cancel_task(state, from) do
+    task =
+      Task.Supervisor.async_nolink(McpHouse.Client.Operations, fn -> notify_cancelled(state) end)
+
+    {:noreply, %{state | task: nil, phase: :cancelling, cancel_task: task, cancel_from: from}}
+  catch
+    :exit, reason ->
+      finish_serialized_cancel(%{state | cancel_from: from}, {:error, {:cancel_failed, reason}})
+  end
+
+  defp finish_serialized_cancel(state, outcome) do
+    if state.cancel_from, do: GenServer.reply(state.cancel_from, outcome)
+    finish(%{state | cancel_task: nil, cancel_from: nil}, {:error, :cancelled})
+  end
 
   defp cancel_pending(%{armed: false} = state) do
     terminal = stop_worker(state.task)
 
     receive do
-      :operation_dispatched -> {notify_cancelled(state), terminal}
+      {:operation_dispatched, id} -> {notify_cancelled(%{state | wire_id: id}), terminal}
     after
       0 -> {:ok, terminal}
     end
@@ -196,7 +256,7 @@ defmodule McpHouse.Client.Operation do
   end
 
   defp notify_cancelled(state) do
-    state.cancel.()
+    if is_function(state.cancel, 1), do: state.cancel.(state.wire_id), else: state.cancel.()
   rescue
     error -> {:error, {:cancel_failed, error}}
   end

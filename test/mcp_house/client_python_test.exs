@@ -76,6 +76,67 @@ defmodule McpHouse.ClientPythonTest do
     end
   end
 
+  for revision <- ["2026-07-28", "2025-11-25"] do
+    @tag revision: revision
+    test "answers Python elicitation with #{revision}", %{revision: revision} do
+      {_port, %{"url" => url}} = start_peer("sse", revision)
+      assert {:ok, default_client} = Client.connect(url, protocol_version: revision)
+
+      case Client.call_tool(default_client, "ask", %{}) do
+        {:error, {:rpc, %{"code" => code}}} -> assert code < 0
+        {:ok, %{"isError" => true}} -> :ok
+      end
+
+      assert :ok = Client.close(default_client)
+      owner = self()
+
+      for {response, expected} <- [
+            {%{"action" => "accept", "content" => %{"name" => "Ada"}}, "accepted Ada"},
+            {%{"action" => "decline"}, "decline"},
+            {%{"action" => "cancel"}, "cancel"}
+          ] do
+        callback = fn request ->
+          send(owner, {:elicitation, request})
+          response
+        end
+
+        assert {:ok, client} =
+                 Client.connect(url, protocol_version: revision, on_elicitation: callback)
+
+        assert {:ok, %{"content" => [%{"text" => ^expected}]}} =
+                 Client.call_tool(client, "ask", %{})
+
+        assert_received {:elicitation, %{"message" => "Who should be greeted?"}}
+        assert :ok = Client.close(client)
+      end
+    end
+  end
+
+  test "legacy HTTP cancels the tool after replying to its mid-call request" do
+    {port, %{"url" => url}} = start_peer("sse", "2025-11-25")
+
+    assert {:ok, client} =
+             Client.connect(url,
+               protocol_version: "2025-11-25",
+               on_elicitation: fn _params ->
+                 %{"action" => "accept", "content" => %{"name" => "Ada"}}
+               end
+             )
+
+    owner = self()
+
+    operation =
+      Client.start_tool_call(client, "wait_after_input", %{"trace" => ""},
+        on_progress: &send(owner, {:progress, &1["message"]})
+      )
+
+    assert_receive {:progress, "continuation started"}, 2_000
+    assert :ok = Client.cancel(operation)
+    assert {:error, :cancelled} = Client.await(operation)
+    assert %{"input_call_cancelled" => "accept"} = read_peer_message(port)
+    assert :ok = Client.close(client)
+  end
+
   defp assert_catalog(client) do
     assert {:ok, %{"resources" => [%{"uri" => "test://first"}], "nextCursor" => cursor}} =
              Client.list_resources(client)

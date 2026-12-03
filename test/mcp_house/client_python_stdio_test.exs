@@ -13,7 +13,12 @@ defmodule McpHouse.ClientPythonStdioTest do
       script = Path.expand("../support/python_mcp_stdio.py", __DIR__)
 
       assert {:ok, client} =
-               Client.connect_stdio(python, ["-B", script], protocol_version: revision)
+               Client.connect_stdio(python, ["-B", script],
+                 protocol_version: revision,
+                 on_elicitation: fn _params ->
+                   %{"action" => "accept", "content" => %{"name" => "stdio"}}
+                 end
+               )
 
       assert client.protocol_version == revision
       assert {:ok, %{"tools" => tools}} = Client.list_tools(client)
@@ -29,8 +34,50 @@ defmodule McpHouse.ClientPythonStdioTest do
       assert_received {:progress, progress}
       assert progress == 1
 
+      assert {:ok, %{"content" => [%{"text" => "accepted stdio"}]}} =
+               Client.call_tool(client, "ask", %{})
+
       assert :ok = Client.close(client)
       assert {:error, :stdio_closed} = Client.list_tools(client)
+    end
+  end
+
+  @tag :tmp_dir
+  test "modern stdio cancels the active round after elicitation", %{tmp_dir: directory} do
+    python = Path.join(System.get_env("MCP_PYTHON_SDK_PATH", @sdk), ".venv/bin/python")
+    script = Path.expand("../support/python_mcp_stdio.py", __DIR__)
+
+    assert {:ok, client} =
+             Client.connect_stdio(python, ["-B", script],
+               protocol_version: "2026-07-28",
+               on_elicitation: fn _params ->
+                 %{"action" => "accept", "content" => %{"name" => "Ada"}}
+               end
+             )
+
+    marker = Path.join(directory, "cancelled")
+    owner = self()
+
+    operation =
+      Client.start_tool_call(client, "wait_after_input", %{"trace" => marker},
+        on_progress: &send(owner, {:progress, &1["message"]})
+      )
+
+    assert_receive {:progress, "continuation started"}, 2_000
+    assert :ok = Client.cancel(operation)
+    assert {:error, :cancelled} = Client.await(operation)
+    assert await_marker(marker, 100) == {:ok, "accept"}
+    assert :ok = Client.close(client)
+  end
+
+  defp await_marker(path, attempts) do
+    case File.read(path) do
+      {:error, :enoent} when attempts > 0 ->
+        Process.sleep(10)
+        await_marker(path, attempts - 1)
+
+      result ->
+        result
     end
   end
 end

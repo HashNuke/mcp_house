@@ -13,9 +13,9 @@ import uvicorn
 import mcp as sdk
 from mcp import Client
 import mcp.types as types
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, Elicit, ElicitationResult, MCPServer, Resolve
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 REVISION = "2026-07-28"
 
@@ -106,6 +106,39 @@ def legacy_event_store():
     sys.path.insert(0, str(Path(sdk.__file__).resolve().parents[2] / "examples"))
     from stories.sse_polling.event_store import InMemoryEventStore
     return InMemoryEventStore()
+
+
+class ElicitedName(BaseModel):
+    name: str
+
+
+def ask_name() -> Elicit[ElicitedName]:
+    return Elicit("Who should be greeted?", ElicitedName)
+
+
+@mcp.tool()
+async def ask(answer: Annotated[ElicitationResult[ElicitedName], Resolve(ask_name)]) -> str:
+    if answer.action == "accept":
+        return f"accepted {answer.data.name}"
+    return answer.action
+
+
+@mcp.tool()
+async def wait_after_input(
+    trace: str,
+    ctx: Context,
+    answer: Annotated[ElicitationResult[ElicitedName], Resolve(ask_name)],
+) -> str:
+    await ctx.report_progress(1, 2, "continuation started")
+    try:
+        await asyncio.sleep(30)
+    except asyncio.CancelledError:
+        if trace:
+            Path(trace).write_text(answer.action, encoding="utf-8")
+        else:
+            print(json.dumps({"input_call_cancelled": answer.action}), flush=True)
+        raise
+    return "unexpected completion"
 
 
 @mcp.tool()
