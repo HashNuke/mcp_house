@@ -153,6 +153,23 @@ async def progress(progress, total, message):
 
 async def main(mode: str, revision: str) -> None:
     assert version("mcp") == "2.3.0"
+    if mode == "pinned":
+        old_sse = revision == "2024-11-05"
+        app = mcp.sse_app() if old_sse else mcp.streamable_http_app(json_response=True)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            server = uvicorn.Server(uvicorn.Config(app, log_config=None, log_level="warning"))
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                path = "sse" if old_sse else "mcp"
+                print(json.dumps({"url": f"http://127.0.0.1:{listener.getsockname()[1]}/{path}"}), flush=True)
+                await asyncio.to_thread(sys.stdin.buffer.read, 1)
+            finally:
+                server.should_exit = True
+                await task
+        return
     modern = revision == REVISION
     app = mcp.streamable_http_app(
         json_response=mode == "json",

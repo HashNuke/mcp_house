@@ -37,6 +37,8 @@ defmodule McpHouse.Client.HTTP do
       on_open: Keyword.get(opts, :on_open),
       long_lived: Keyword.get(opts, :long_lived),
       stream_ready: false,
+      on_frame: opts[:on_frame],
+      batches: opts[:batches],
       on_closed_before_ack: Keyword.get(opts, :on_closed_before_ack)
     }
 
@@ -178,11 +180,17 @@ defmodule McpHouse.Client.HTTP do
   end
 
   defp send_wire_request(conn, endpoint, method, headers, body, response, deadline, state) do
-    mark_write_attempt(state, method, response)
+    wire_id =
+      case response do
+        {:accepted, id} -> id
+        id -> id
+      end
+
+    mark_write_attempt(state, method, wire_id)
 
     case HTTP.request(conn, method, path(endpoint), headers, body) do
       {:ok, conn, ref} ->
-        mark_dispatched(state, method, response)
+        mark_dispatched(state, method, wire_id)
         receive_response(conn, ref, response, deadline, state)
 
       {:error, _conn, error} ->
@@ -325,6 +333,8 @@ defmodule McpHouse.Client.HTTP do
   defp handle_event({:status, ref, status}, ref, _id, state),
     do: {:more, %{state | status: status}}
 
+  defp handle_event({:headers, ref, _headers}, ref, {:accepted, _}, %{status: 202}), do: :ok
+
   defp handle_event({:headers, ref, _headers}, ref, :notification, %{status: 202}),
     do: :ok
 
@@ -384,7 +394,19 @@ defmodule McpHouse.Client.HTTP do
     do: stream_ended(state)
 
   defp handle_event({:done, ref}, ref, id, %{mode: :json} = state) do
-    case decode_message(state.buffer, id, state) do
+    decoded = Jason.decode(state.buffer)
+
+    result =
+      case decoded do
+        {:ok, batch} when is_list(batch) and state.batches == true ->
+          decoded_frame(decoded, id, state)
+
+        _ ->
+          decode_message(decoded, id, state)
+      end
+
+    case result do
+      {:more, _} -> {:error, :invalid_response}
       {:notification, _message} -> {:error, :invalid_response}
       {:server_request, _message} -> {:error, :invalid_response}
       result -> complete_response(result, state)
@@ -427,6 +449,15 @@ defmodule McpHouse.Client.HTTP do
     do: count_stream_bytes(state, data)
 
   defp count_resumed_bytes(state, _data), do: {:ok, state}
+
+  defp consume_frames(frames, :legacy_stream, state) do
+    Enum.reduce_while(frames, {:more, state}, fn frame, acc ->
+      case state.on_frame.(frame) do
+        :ok -> {:cont, acc}
+        error -> {:halt, error}
+      end
+    end)
+  end
 
   defp consume_frames(frames, id, state) do
     Enum.reduce_while(frames, {:more, state}, fn frame, {:more, current} ->
@@ -486,8 +517,25 @@ defmodule McpHouse.Client.HTTP do
 
   defp stream_frame(data, _id, state) when data in [nil, ""], do: {:more, state}
 
-  defp stream_frame(data, id, state) do
-    case decode_message(data, id, state) do
+  defp stream_frame(data, id, state), do: decoded_frame(Jason.decode(data), id, state)
+
+  defp decoded_frame({:ok, [_ | _] = batch}, id, %{batches: true} = state) do
+    # Deliver side messages before releasing the caller with its correlated reply.
+    {replies, events} =
+      Enum.split_with(batch, &(is_map(&1) and &1["id"] == id and not Map.has_key?(&1, "method")))
+
+    Enum.reduce_while(events ++ replies, {:more, state}, fn message, {:more, current} ->
+      case single_frame({:ok, message}, id, current) do
+        {:more, _} = more -> {:cont, more}
+        result -> {:halt, result}
+      end
+    end)
+  end
+
+  defp decoded_frame(decoded, id, state), do: single_frame(decoded, id, state)
+
+  defp single_frame(decoded, id, state) do
+    case decode_message(decoded, id, state) do
       {:notification, message} -> notify(message, state)
       {:server_request, message} -> answer_request(message, state)
       result -> complete_response(result, state)
@@ -565,11 +613,11 @@ defmodule McpHouse.Client.HTTP do
   defp complete_response(result, _state), do: result
 
   defp decode_message(
-         data,
+         decoded,
          id,
          %{status: status, headers: headers, submission: submission} = state
        ) do
-    case Jason.decode(data) do
+    case decoded do
       {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "error" => error} = message}
       when is_map(error) or not is_nil(submission) ->
         decode_rpc_error(message, error, status, submission)

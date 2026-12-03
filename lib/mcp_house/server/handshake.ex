@@ -3,8 +3,8 @@ defmodule McpHouse.Server.Handshake do
   import Plug.Conn
   alias McpHouse.Server.{Headers, Sessions}
   @modern "2026-07-28"
-  @legacy ["2025-11-25", "2025-06-18"]
-  @supported [@modern | @legacy]
+  @legacy ~w(2025-11-25 2025-06-18 2025-03-26)
+  @supported [@modern, "2024-11-05" | @legacy]
 
   def configure(opts) do
     versions = Keyword.get(opts, :protocol_versions, [@modern])
@@ -16,14 +16,27 @@ defmodule McpHouse.Server.Handshake do
     sessions = Sessions.config(Keyword.get(opts, :sessions))
     legacy = Enum.reject(versions, &(&1 == @modern))
     if sessions && legacy == [], do: raise(ArgumentError, "sessions require a handshake revision")
-    %{modern: @modern in versions, versions: legacy, sessions: sessions}
+
+    %{
+      modern: @modern in versions,
+      versions: Enum.filter(legacy, &(&1 in @legacy)),
+      sse: "2024-11-05" in legacy,
+      sessions: sessions
+    }
   end
 
   def route(conn, body, config) do
     select_profile(get_req_header(conn, "mcp-protocol-version"), conn, body, config)
   end
 
-  defp select_profile(_, _, _, %{versions: []}), do: :modern
+  def sse_message(conn, body) do
+    config = %{versions: ["2024-11-05"], sessions: nil}
+    header = if match?(%{"method" => "initialize"}, body), do: [], else: ["2024-11-05"]
+    if modern_fields?(conn, body), do: {:error, 400}, else: request(conn, body, header, config)
+  end
+
+  defp select_profile(_, _, _, %{versions: [], modern: true}), do: :modern
+  defp select_profile(_, _, _, %{versions: [], modern: false}), do: {:error, 400}
 
   defp select_profile([@modern], conn, _, %{modern: true}) do
     if get_req_header(conn, "mcp-session-id") == [], do: :modern, else: {:error, 400}
@@ -79,7 +92,7 @@ defmodule McpHouse.Server.Handshake do
   end
 
   defp close(conn, config) do
-    with [rev] <- get_req_header(conn, "mcp-protocol-version"),
+    with [rev] <- legacy_header(get_req_header(conn, "mcp-protocol-version")),
          true <- rev in config.versions do
       Sessions.run(config.sessions, :close, conn, rev)
     else
@@ -112,11 +125,31 @@ defmodule McpHouse.Server.Handshake do
     end
   end
 
+  defp request(conn, body, [], config), do: request(conn, body, legacy_header([]), config)
+
+  defp request(conn, [_ | _] = batch, ["2025-03-26"], config) do
+    with true <- "2025-03-26" in config.versions,
+         true <- Enum.all?(batch, &(not modern_meta?(&1))),
+         true <- Enum.all?(batch, &is_map/1),
+         true <-
+           Enum.all?(batch, &Map.has_key?(&1, "method")) or
+             Enum.all?(batch, &(not Map.has_key?(&1, "method"))),
+         messages = Enum.map(batch, &classify/1),
+         true <- Enum.all?(messages, &match?({:ok, _, _}, &1)),
+         action = if({:ok, :initialized, :accepted} in messages, do: :initialized, else: :request),
+         {:ok, conn} <- Sessions.run(config.sessions, action, conn, "2025-03-26") do
+      {:batch, conn, for({:ok, _, {_, _, _} = request} <- messages, do: request)}
+    else
+      false -> {:error, 400}
+      error -> error
+    end
+  end
+
   defp request(conn, body, [rev], config) do
     with true <- rev in config.versions,
          {:ok, action, message} <- classify(body),
          {:ok, conn} <- Sessions.run(config.sessions, action, conn, rev) do
-      {:handshake, conn, message}
+      {:handshake, conn, message, rev}
     else
       false -> {:error, 400}
       error -> error
@@ -124,6 +157,9 @@ defmodule McpHouse.Server.Handshake do
   end
 
   defp request(_, _, _, _), do: {:error, 400}
+
+  defp legacy_header([]), do: ["2025-03-26"]
+  defp legacy_header(header), do: header
 
   defp classify(%{"jsonrpc" => "2.0", "method" => method} = msg)
        when is_binary(method) and method != "initialize" and not is_map_key(msg, "result") and

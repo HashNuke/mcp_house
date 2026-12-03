@@ -2,9 +2,8 @@ defmodule McpHouse.Client do
   @moduledoc """
   Discover and call MCP servers from an Elixir application.
 
-  `connect/2` accepts a Streamable HTTP endpoint using revision `2026-07-28`
-  or `2025-11-25` and returns a client that holds the negotiated capabilities
-  and any session ID. HTTP requests open their own connections. A client can
+  `connect/2` supports Streamable HTTP and legacy HTTP+SSE endpoints.
+  It returns a client holding the negotiated capabilities and session. A client can
   be shared across processes when its callbacks can run there. Use
   `connect_stdio/3` for a local subprocess.
 
@@ -54,6 +53,7 @@ defmodule McpHouse.Client do
   alias McpHouse.Client.Deadline
   alias McpHouse.Client.Elicitation
   alias McpHouse.Client.HTTP
+  alias McpHouse.Client.LegacySSE
   alias McpHouse.Client.Limits
   alias McpHouse.Client.Operation
   alias McpHouse.Client.Stdio
@@ -61,14 +61,17 @@ defmodule McpHouse.Client do
   alias McpHouse.Client.ToolHeaders
 
   @revision "2026-07-28"
-  @handshake_revision "2025-11-25"
+  @http_handshakes ~w(2025-11-25 2025-06-18 2025-03-26)
+  @handshakes @http_handshakes ++ ["2024-11-05"]
   @max_tool_pages 64
   @meta_prefix "io.modelcontextprotocol/"
 
-  @derive {Inspect, except: [:bearer_token, :credentials, :session_id]}
+  @derive {Inspect, except: [:bearer_token, :credentials, :session_id, :message_endpoint]}
   @enforce_keys [:endpoint, :timeout, :client_info]
   defstruct [
     :endpoint,
+    :legacy_stream,
+    :message_endpoint,
     :timeout,
     :limits,
     :deadline,
@@ -109,8 +112,9 @@ defmodule McpHouse.Client do
   and 32 MiB across an SSE stream and its resumptions.
 
   The default `:protocol_version` is `:auto`, which probes 2026-07-28 first.
-  Pass a revision string to require that revision. Passing `"2025-11-25"`
-  starts with the initialization handshake.
+  Pass a revision string to require that revision. The three 2025 revisions
+  start with an initialization POST. For `"2024-11-05"`, pass the SSE URL.
+  The calling process owns its stream until it exits or calls `close/1`.
 
   For a protected HTTP endpoint, pass a token or zero-arity token provider
   as `:bearer_token`. A provider supplies the current token on each request.
@@ -203,10 +207,12 @@ defmodule McpHouse.Client do
     end
   end
 
-  defp install_stdio_handler(%{protocol_version: @handshake_revision} = client, transport) do
+  defp install_stdio_handler(%{protocol_version: rev} = client, transport)
+       when rev in @handshakes do
     Stdio.handle_peer_requests(
       transport,
-      &Elicitation.encode_legacy_reply(&1, client.on_elicitation)
+      &Elicitation.encode_legacy_reply(&1, client.on_elicitation),
+      rev
     )
   end
 
@@ -487,11 +493,12 @@ defmodule McpHouse.Client do
   end
 
   defp start_subscription(
-         %{protocol_version: @handshake_revision} = client,
+         %{protocol_version: rev} = client,
          filter,
          on_event,
          ready
-       ) do
+       )
+       when rev in @handshakes do
     key = {client.endpoint, client.session_id || client.connection_ref}
     uris = filter["resourceSubscriptions"] || []
 
@@ -516,6 +523,13 @@ defmodule McpHouse.Client do
       {:error, {:already_registered, _owner}} ->
         {:error, :subscription_already_open}
     end
+  end
+
+  defp legacy_notification_stream(%{legacy_stream: stream}, filter, on_event, ready)
+       when is_pid(stream) do
+    LegacySSE.listen(stream, &Subscription.legacy_event(&1, filter, on_event), fn ->
+      if ready, do: ready.(filter)
+    end)
   end
 
   defp legacy_notification_stream(client, filter, on_event, ready) do
@@ -606,7 +620,7 @@ defmodule McpHouse.Client do
     )
   end
 
-  defp new_wire_attempt(%{protocol_version: @handshake_revision, endpoint: %URI{}}),
+  defp new_wire_attempt(%{protocol_version: rev, endpoint: %URI{}}) when rev in @handshakes,
     do: :atomics.new(1, [])
 
   defp new_wire_attempt(_client), do: nil
@@ -769,6 +783,7 @@ defmodule McpHouse.Client do
   the cleanup provider must authorize the HTTP DELETE.
   """
   def close(%__MODULE__{endpoint: {:stdio, transport}}), do: Stdio.close(transport)
+  def close(%__MODULE__{legacy_stream: stream}) when is_pid(stream), do: LegacySSE.close(stream)
   def close(%__MODULE__{session_id: nil}), do: :ok
 
   def close(%__MODULE__{} = client) do
@@ -784,13 +799,16 @@ defmodule McpHouse.Client do
   defp connect_revision(client, :auto) do
     case connect_revision(client, @revision) do
       {:error, {:rpc, %{"code" => code}}} when code in [-32_600, -32_601] ->
-        initialize(client)
+        connect_handshake(client)
 
-      {:error, {:http, status}} when status in [400, 405, 422] ->
-        initialize(client)
+      {:error, {:http, status}} when status in [400, 404, 405, 422] ->
+        connect_handshake(client)
 
       {:error, {:unsupported_protocol_version, versions}} = error ->
-        if @handshake_revision in versions, do: initialize(client), else: error
+        case Enum.filter(handshake_versions(client), &(&1 in versions)) do
+          [] -> error
+          mutual -> initialize(client, mutual)
+        end
 
       result ->
         result
@@ -803,23 +821,81 @@ defmodule McpHouse.Client do
     end
   end
 
-  defp connect_revision(client, @handshake_revision), do: initialize(client)
+  defp connect_revision(%{endpoint: %URI{}} = client, "2024-11-05") do
+    read = fn frame ->
+      handle = fn event -> handle_legacy_frame(frame.(event), client) end
+      receiver = %{client | stream_options: [long_lived: :sse, on_frame: handle]}
+      http_exchange(receiver, "GET", [{"accept", "text/event-stream"}], nil, :legacy_stream)
+    end
+
+    with {:ok, stream, url} <- LegacySSE.open(client.endpoint, client.deadline, read) do
+      case initialize(%{client | legacy_stream: stream, message_endpoint: url}, ["2024-11-05"]) do
+        {:ok, _client} = result ->
+          result
+
+        error ->
+          LegacySSE.close(stream)
+          error
+      end
+    end
+  end
+
+  defp connect_revision(%{endpoint: {:stdio, _}} = client, version) when version in @handshakes,
+    do: initialize(client, [version])
+
+  defp connect_revision(client, version) when version in @http_handshakes,
+    do: initialize(client, [version])
 
   defp connect_revision(_client, version),
     do: {:error, {:unsupported_protocol_version, [version]}}
 
-  defp initialize(client) do
-    client = %{client | protocol_version: @handshake_revision}
+  defp handle_legacy_frame({:request, url, request}, client) do
+    peer = %{client | endpoint: url, protocol_version: "2024-11-05", deadline: nil}
+
+    with {:ok, body} <- Elicitation.encode_legacy_reply(request, nil) do
+      http_exchange(
+        peer,
+        "POST",
+        [{"content-type", "application/json"}],
+        body,
+        :notification,
+        request["method"]
+      )
+    end
+  end
+
+  defp handle_legacy_frame(result, _client), do: result
+
+  defp connect_handshake(client) do
+    case initialize(client, handshake_versions(client)) do
+      {:error, {:http, status}}
+      when is_struct(client.endpoint, URI) and status in [400, 404, 405] ->
+        connect_revision(client, "2024-11-05")
+
+      {:error, {:rpc, %{"code" => code}}}
+      when is_struct(client.endpoint, URI) and code in [-32_600, -32_601] ->
+        connect_revision(client, "2024-11-05")
+
+      result ->
+        result
+    end
+  end
+
+  defp handshake_versions(%{endpoint: {:stdio, _}}), do: @handshakes
+  defp handshake_versions(_client), do: @http_handshakes
+
+  defp initialize(client, [offer | _] = allowed) do
+    client = %{client | protocol_version: offer}
 
     params = %{
-      "protocolVersion" => @handshake_revision,
+      "protocolVersion" => offer,
       "clientInfo" => client.client_info,
-      "capabilities" => Elicitation.capabilities(client.on_elicitation)
+      "capabilities" => legacy_capabilities(offer, client.on_elicitation)
     }
 
     case post(client, "initialize", params, []) do
       {:ok, result, headers} ->
-        finish_initialization(%{client | session_id: HTTP.session_id(headers)}, result)
+        finish_initialization(%{client | session_id: HTTP.session_id(headers)}, result, allowed)
 
       {:error, {:initialize_failed, reason, session_id}} ->
         close(%{client | session_id: session_id})
@@ -830,8 +906,8 @@ defmodule McpHouse.Client do
     end
   end
 
-  defp finish_initialization(client, result) do
-    with {:ok, client} <- accept_initialization(client, result),
+  defp finish_initialization(client, result, allowed) do
+    with {:ok, client} <- accept_initialization(client, result, allowed),
          :ok <- post(client, "notifications/initialized", %{}, [], :notification) do
       {:ok, client}
     else
@@ -841,19 +917,28 @@ defmodule McpHouse.Client do
     end
   end
 
-  defp accept_initialization(client, %{"protocolVersion" => @handshake_revision} = result) do
-    {:ok,
-     %{
-       client
-       | server_info: result["serverInfo"],
-         capabilities: result["capabilities"]
-     }}
+  defp legacy_capabilities(version, handler) when version < "2025-06-18" or is_nil(handler),
+    do: %{}
+
+  defp legacy_capabilities("2025-06-18", _handler), do: %{"elicitation" => %{}}
+  defp legacy_capabilities(_, handler), do: Elicitation.capabilities(handler)
+
+  defp accept_initialization(client, %{"protocolVersion" => version} = result, allowed) do
+    if version in allowed do
+      {:ok,
+       %{
+         client
+         | protocol_version: version,
+           server_info: result["serverInfo"],
+           on_elicitation: if(version >= "2025-06-18", do: client.on_elicitation),
+           capabilities: result["capabilities"]
+       }}
+    else
+      {:error, {:unsupported_protocol_version, [version]}}
+    end
   end
 
-  defp accept_initialization(_client, %{"protocolVersion" => version}),
-    do: {:error, {:unsupported_protocol_version, [version]}}
-
-  defp accept_initialization(_client, _result),
+  defp accept_initialization(_client, _result, _allowed),
     do: {:error, :invalid_initialize_response}
 
   defp parse_endpoint(url) do
@@ -946,7 +1031,8 @@ defmodule McpHouse.Client do
   defp input_delay(%{deadline: nil}, true, delay), do: Process.sleep(delay)
   defp input_delay(client, true, delay), do: Deadline.sleep(client.deadline, delay)
 
-  defp request_metadata(%{protocol_version: @handshake_revision}, _method, params, _headers, meta) do
+  defp request_metadata(%{protocol_version: rev}, _method, params, _headers, meta)
+       when rev in @handshakes do
     params = if map_size(meta) == 0, do: params, else: Map.put(params, "_meta", meta)
     {params, []}
   end
@@ -961,6 +1047,8 @@ defmodule McpHouse.Client do
 
     {Map.put(params, "_meta", meta), [{"mcp-method", method} | extra_headers]}
   end
+
+  defp session_headers(%{legacy_stream: stream}) when is_pid(stream), do: []
 
   defp session_headers(client) do
     version = {"mcp-protocol-version", client.protocol_version || @revision}
@@ -1009,10 +1097,26 @@ defmodule McpHouse.Client do
         client.on_dispatched
       )
 
+  defp exchange(%{legacy_stream: stream} = client, method, headers, body, response)
+       when is_pid(stream) do
+    client = ensure_deadline(client)
+
+    LegacySSE.exchange(stream, response, client, fn ->
+      http_exchange(
+        %{client | endpoint: client.message_endpoint},
+        "POST",
+        headers,
+        body,
+        {:accepted, response},
+        method
+      )
+    end)
+  end
+
   defp exchange(client, rpc_method, headers, body, response),
     do: http_exchange(client, "POST", headers, body, response, rpc_method)
 
-  defp server_request_handler(%{protocol_version: @handshake_revision} = client),
+  defp server_request_handler(%{protocol_version: rev} = client) when rev in @handshakes,
     do: &reply_to_server_request(client, &1, &2, &3)
 
   defp server_request_handler(_client), do: nil
@@ -1060,10 +1164,11 @@ defmodule McpHouse.Client do
       on_notification: client.on_notification,
       on_request: server_request_handler(client),
       on_dispatched: client.on_dispatched,
+      batches: client.protocol_version == "2025-03-26",
       capture_initialize: rpc_method == "initialize",
       resume:
         method == "POST" and is_integer(response) and
-          client.protocol_version == @handshake_revision
+          client.protocol_version in @http_handshakes
     ]
 
     HTTP.exchange(

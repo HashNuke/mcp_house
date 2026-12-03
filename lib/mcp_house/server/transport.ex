@@ -19,10 +19,17 @@ defmodule McpHouse.Server.Transport do
       conn.method != "POST" ->
         reject(put_resp_header(conn, "allow", if(delete?, do: "POST, DELETE", else: "POST")), 405)
 
+      true ->
+        read_message(conn, :json_reply)
+    end
+  end
+
+  def read_message(conn, mode) do
+    cond do
       not json_type?(get_req_header(conn, "content-type")) ->
         reject(conn, 415)
 
-      not accepts_json?(get_req_header(conn, "accept")) ->
+      mode == :json_reply and not accepts_json?(get_req_header(conn, "accept")) ->
         reject(conn, 406)
 
       true ->
@@ -30,9 +37,9 @@ defmodule McpHouse.Server.Transport do
     end
   end
 
-  defp permitted_origin?([], _), do: true
-  defp permitted_origin?([origin], allowed), do: origin in allowed
-  defp permitted_origin?(_, _), do: false
+  def permitted_origin?([], _), do: true
+  def permitted_origin?([origin], allowed), do: origin in allowed
+  def permitted_origin?(_, _), do: false
   defp reject(conn, status), do: {:sent, halt(send_resp(conn, status, ""))}
   defp json_type?([type]), do: match?({:ok, "application", "json", _}, Utils.media_type(type))
   defp json_type?(_), do: false

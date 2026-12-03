@@ -21,6 +21,19 @@ defmodule McpHouse.ClientStdioTest do
     refute Process.alive?(transport)
   end
 
+  test "a March peer can batch stdio replies" do
+    script = """
+    IFS= read -r request
+    printf '%s\\n' '[{"jsonrpc":"2.0","id":9,"result":{"ok":true}}]'
+    IFS= read -r done
+    """
+
+    assert {:ok, transport} = Stdio.start(System.find_executable("sh"), ["-c", script])
+    assert :ok = Stdio.handle_peer_requests(transport, fn _ -> {:ok, "{}"} end, "2025-03-26")
+    assert {:ok, %{"ok" => true}, []} = Stdio.exchange(transport, "{}", 9, 500)
+    assert :ok = Stdio.close(transport)
+  end
+
   test "reports a child exit to pending callers and releases the transport" do
     script = "IFS= read -r request; exit 23"
     assert {:ok, transport} = Stdio.start(System.find_executable("sh"), ["-c", script])

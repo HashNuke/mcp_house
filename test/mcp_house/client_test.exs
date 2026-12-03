@@ -43,8 +43,8 @@ defmodule McpHouse.ClientTest do
   end
 
   test "rejects a discovery response with no supported revision" do
-    url = endpoint(fn conn, request -> discover(conn, request, ["2025-06-18"]) end)
-    assert {:error, {:unsupported_protocol_version, ["2025-06-18"]}} = Client.connect(url)
+    url = endpoint(fn conn, request -> discover(conn, request, ["1900-01-01"]) end)
+    assert {:error, {:unsupported_protocol_version, ["1900-01-01"]}} = Client.connect(url)
   end
 
   test "falls back after an unsupported probe and carries the negotiated session ID" do
@@ -103,6 +103,71 @@ defmodule McpHouse.ClientTest do
 
     assert {:error, {:unsupported_protocol_version, ["2025-06-18"]}} =
              Client.connect(url, protocol_version: "2025-11-25")
+  end
+
+  test "auto accepts an older counteroffer and sends its version on subsequent requests" do
+    url =
+      endpoint(fn conn, request ->
+        case request["method"] do
+          "server/discover" ->
+            send_resp(conn, 400, "")
+
+          "initialize" ->
+            reply(
+              conn,
+              request,
+              Map.put(initialization_result(), "protocolVersion", "2025-03-26")
+            )
+
+          "notifications/initialized" ->
+            assert get_req_header(conn, "mcp-protocol-version") == ["2025-03-26"]
+            send_resp(conn, 202, "")
+        end
+      end)
+
+    assert {:ok, %{protocol_version: "2025-03-26"}} = Client.connect(url)
+  end
+
+  test "March handles progress and a response batched into one SSE event" do
+    url =
+      endpoint(fn conn, request ->
+        case request["method"] do
+          "initialize" ->
+            reply(
+              conn,
+              request,
+              Map.put(initialization_result(), "protocolVersion", "2025-03-26")
+            )
+
+          "notifications/initialized" ->
+            send_resp(conn, 202, "")
+
+          "tools/call" ->
+            batch = [
+              %{
+                "jsonrpc" => "2.0",
+                "method" => "notifications/progress",
+                "params" => %{"progressToken" => "t", "progress" => 1}
+              },
+              %{"jsonrpc" => "2.0", "id" => request["id"], "result" => %{"content" => []}}
+            ]
+
+            conn
+            |> put_resp_content_type("text/event-stream")
+            |> send_resp(200, "data: " <> Jason.encode!(batch) <> "\n\n")
+        end
+      end)
+
+    assert {:ok, client} = Client.connect(url, protocol_version: "2025-03-26")
+    owner = self()
+
+    assert {:ok, %{"content" => []}} =
+             Client.call_tool(client, "echo", %{},
+               progress_token: "t",
+               on_progress: &send(owner, {:progress, &1})
+             )
+
+    assert_received {:progress, %{"progress" => 1}}
   end
 
   defp assert_legacy_headers(conn) do

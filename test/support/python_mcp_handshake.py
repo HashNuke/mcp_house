@@ -4,6 +4,7 @@ import sys
 
 import httpx2
 from mcp import Client
+from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 
 
@@ -33,4 +34,12 @@ async def probe(url):
 
 
 if __name__ == "__main__":
-    asyncio.run(probe(sys.argv[1]))
+    async def restricted(url, revision):
+        transport = sse_client(url) if revision == "2024-11-05" else streamable_http_client(url)
+        async with Client(transport, mode="legacy") as client:
+            assert client.protocol_version == revision
+            assert (await client.list_tools()).tools[0].name == "echo"
+            result = await client.call_tool("echo", {"text": "wire"})
+            assert result.content[0].text == "wire"
+
+    asyncio.run(restricted(*sys.argv[1:]) if len(sys.argv) == 3 else probe(sys.argv[1]))

@@ -1,8 +1,9 @@
 defmodule McpHouse.Server do
   @moduledoc """
-  A Plug serving MCP tools over Streamable HTTP. By default it accepts
-  `2026-07-28` requests. To accept legacy handshakes, include `2025-11-25`
-  or `2025-06-18` in the mount's `:protocol_versions` list. Set `:sessions` to
+  A Plug serving MCP tools over HTTP. By default it accepts only
+  `2026-07-28`. Enable `2025-11-25`, `2025-06-18`, or `2025-03-26` for
+  Streamable HTTP handshakes. Enable `2024-11-05` for HTTP+SSE. List
+  the desired revisions in the mount's `:protocol_versions` option. Set `:sessions` to
   bind handshake sessions to authenticated principals through a
   `McpHouse.Server.SessionStore` implementation.
 
@@ -49,6 +50,7 @@ defmodule McpHouse.Server do
   alias McpHouse.Server.Execution
   alias McpHouse.Server.Handshake
   alias McpHouse.Server.Headers
+  alias McpHouse.Server.LegacySSE
   alias McpHouse.Server.Transport
 
   @revision "2026-07-28"
@@ -183,7 +185,27 @@ defmodule McpHouse.Server do
     end
   end
 
-  defp handle(conn, opts) do
+  defp handle(conn, %{protocol: %{sse: true}} = opts) do
+    cond do
+      conn.method == "GET" and get_req_header(conn, "mcp-protocol-version") == [] ->
+        LegacySSE.open(conn, opts)
+
+      conn.method == "POST" and List.last(conn.path_info) == "messages" ->
+        LegacySSE.post(conn, opts, &legacy_response/3)
+
+      true ->
+        handle_streamable(conn, opts)
+    end
+  end
+
+  defp handle(conn, opts), do: handle_streamable(conn, opts)
+
+  defp legacy_response(conn, opts, {id, method, params}) do
+    {_status, reply} = response(conn, opts, id, method, params, "2024-11-05")
+    reply
+  end
+
+  defp handle_streamable(conn, opts) do
     case Transport.read(conn, opts.origins, opts.protocol.sessions != nil) do
       {:ok, conn, body} ->
         route(conn, opts, body)
@@ -214,11 +236,23 @@ defmodule McpHouse.Server do
           result: %{protocolVersion: rev, serverInfo: opts.info, capabilities: %{tools: %{}}}
         })
 
-      {:handshake, conn, :accepted} ->
+      {:handshake, conn, :accepted, _rev} ->
         empty(conn, 202)
 
-      {:handshake, conn, {id, method, params}} ->
-        respond(conn, opts, id, method, params, :handshake)
+      {:handshake, conn, {id, method, params}, rev} ->
+        respond(conn, opts, id, method, params, rev)
+
+      {:batch, conn, []} ->
+        empty(conn, 202)
+
+      {:batch, conn, requests} ->
+        replies =
+          Enum.map(requests, fn {id, method, params} ->
+            {_status, reply} = response(conn, opts, id, method, params, "2025-03-26")
+            ["event: message\ndata: ", Jason.encode_to_iodata!(reply), "\n\n"]
+          end)
+
+        conn |> put_resp_content_type("text/event-stream") |> send_resp(200, replies) |> halt()
 
       {:error, 400} ->
         error(conn, request_id(body), 400, -32_600, "Invalid MCP request")
@@ -257,6 +291,11 @@ defmodule McpHouse.Server do
   end
 
   defp respond(conn, opts, id, method, params, profile) do
+    {status, body} = response(conn, opts, id, method, params, profile)
+    json(conn, status, body)
+  end
+
+  defp response(conn, opts, id, method, params, profile) do
     timeout = timeout_for(method, params, opts)
 
     result =
@@ -266,28 +305,33 @@ defmodule McpHouse.Server do
 
     case result do
       :timeout ->
-        json(conn, rpc_status(profile, 500), %{
-          jsonrpc: "2.0",
-          id: id,
-          error: %{code: -32_603, message: "Handler timed out", data: %{type: "handler_timeout"}}
-        })
+        {rpc_status(profile, 500),
+         %{
+           jsonrpc: "2.0",
+           id: id,
+           error: %{code: -32_603, message: "Handler timed out", data: %{type: "handler_timeout"}}
+         }}
 
       {:ok, result} ->
-        result =
-          if profile == :modern,
-            do: Map.merge(result, %{resultType: "complete", _meta: %{@info => opts.info}}),
-            else: result
-
-        json(conn, 200, %{jsonrpc: "2.0", id: id, result: result})
+        {200, %{jsonrpc: "2.0", id: id, result: wire_result(result, profile, opts)}}
 
       {:error, status, code, msg} ->
-        error(conn, id, rpc_status(profile, status), code, msg)
+        {rpc_status(profile, status),
+         %{jsonrpc: "2.0", id: id, error: %{code: code, message: msg}}}
     end
   end
 
+  defp wire_result(result, :modern, opts),
+    do: Map.merge(result, %{resultType: "complete", _meta: %{@info => opts.info}})
+
+  defp wire_result(result, revision, _) when revision in ["2024-11-05", "2025-03-26"],
+    do: Map.delete(result, :structuredContent)
+
+  defp wire_result(result, _, _), do: result
+
   # A handshake client interprets a transport 404 as session loss.
-  defp rpc_status(:handshake, _status), do: 200
   defp rpc_status(:modern, status), do: status
+  defp rpc_status(_, _status), do: 200
 
   @doc "Milliseconds left in the current handler execution, or `:infinity`."
   def remaining_time(%Plug.Conn{assigns: assigns}),
@@ -308,7 +352,7 @@ defmodule McpHouse.Server do
   defp operation("server/discover"), do: :discover
   defp operation(_), do: :unknown
 
-  defp dispatch("ping", _, _, _, :handshake), do: {:ok, %{}}
+  defp dispatch("ping", _, _, _, rev) when is_binary(rev), do: {:ok, %{}}
 
   defp dispatch("server/discover", _, _, _, :modern),
     do:
@@ -322,6 +366,9 @@ defmodule McpHouse.Server do
 
   defp dispatch("tools/list", _, conn, opts, profile) do
     tools = Enum.filter(opts.listing, &visible?(opts.visible?, &1.name, conn))
+
+    tools =
+      if profile == "2024-11-05", do: Enum.map(tools, &Map.delete(&1, :annotations)), else: tools
 
     if profile == :modern,
       do: {:ok, %{tools: tools, ttlMs: 0, cacheScope: "private"}},
@@ -350,7 +397,7 @@ defmodule McpHouse.Server do
   defp dispatch(_, _, _, _, _), do: {:error, 404, -32_601, "Method not found"}
 
   defp validate_headers(:modern, conn, headers, args), do: Headers.validate(conn, headers, args)
-  defp validate_headers(:handshake, _, _, _), do: :ok
+  defp validate_headers(_rev, _, _, _), do: :ok
 
   defp visible?(nil, _, _), do: true
   defp visible?(check, name, conn), do: check.(name, conn) === true

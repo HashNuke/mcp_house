@@ -57,7 +57,7 @@ defmodule McpHouse.Client.SSE do
   defp parse_frame(frame) do
     frame
     |> String.split(@line_break)
-    |> Enum.reduce(%{id: nil, retry: nil, data: []}, &parse_field/2)
+    |> Enum.reduce(%{id: nil, retry: nil, event: "message", data: []}, &parse_field/2)
     |> Map.update!(:data, &join_data/1)
   end
 
@@ -68,6 +68,8 @@ defmodule McpHouse.Client.SSE do
       [field] -> put_field(frame, field, "")
     end
   end
+
+  defp put_field(frame, "event", event), do: %{frame | event: event}
 
   defp put_field(frame, "data", value), do: %{frame | data: [value | frame.data]}
 

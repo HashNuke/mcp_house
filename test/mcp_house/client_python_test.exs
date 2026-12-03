@@ -10,6 +10,40 @@ defmodule McpHouse.ClientPythonTest do
     assert Path.relative_to(@sdk, Path.expand("../..", __DIR__)) == "vendor/mcp-python-sdk"
   end
 
+  for revision <- ~w(2024-11-05 2025-03-26 2025-06-18) do
+    @tag revision: revision
+    test "negotiates #{revision} and calls the reference HTTP server", %{revision: revision} do
+      {_port, %{"url" => url}} = start_peer("pinned", revision)
+      assert {:ok, client} = Client.connect(url, protocol_version: revision)
+      assert client.protocol_version == revision
+      assert {:ok, %{"tools" => tools}} = Client.list_tools(client)
+      assert Enum.any?(tools, &(&1["name"] == "echo"))
+
+      assert {:ok, %{"content" => [%{"text" => "legacy"}]}} =
+               Client.call_tool(client, "echo", %{"text" => "legacy"})
+
+      assert :ok = Client.close(client)
+
+      if revision == "2024-11-05" do
+        assert {:error, :stream_closed} = Client.list_tools(client)
+        assert {:ok, auto} = Client.connect(url, limits: [])
+        assert auto.protocol_version == revision
+        owner = self()
+
+        assert {:ok, _} =
+                 Client.call_tool(auto, "echo", %{"text" => "progress"},
+                   on_progress: fn %{"progress" => value} when value == 1 ->
+                     send(owner, {:progress_callback, self()})
+                   end
+                 )
+
+        assert_received {:progress_callback, worker}
+        refute worker == owner
+        assert :ok = Client.close(auto)
+      end
+    end
+  end
+
   for mode <- ["json", "sse"], revision <- ["2026-07-28", "2025-11-25"] do
     @tag mode: mode, revision: revision
     test "calls the reference server with #{revision} in #{mode} mode", %{

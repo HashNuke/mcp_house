@@ -13,13 +13,15 @@ Turn functions in your Elixir app into tools that AI clients can call through th
 
 ## MCP protocol support
 
-The HTTP server enables only `2026-07-28` by default. To accept either supported legacy revision, include it in the mount’s `:protocol_versions` list.
+The HTTP server enables only `2026-07-28` by default. To accept a legacy revision, include it in the mount’s `:protocol_versions` list.
 
 | Protocol version | Server | Client | New features |
 | --- | :---: | :---: | --- |
 | [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) | ✅ | ✅ | • Stateless requests<br>• `server/discover`<br>• HTTP routing headers |
 | [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/changelog) | ✅ | ✅ | • OpenID Connect discovery<br>• SSE polling |
-| [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/changelog) | ✅ | — | • Structured tool output<br>• `MCP-Protocol-Version` header |
+| [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/changelog) | ✅ | ✅ | • Structured tool output<br>• `MCP-Protocol-Version` header |
+| [2025-03-26](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports) | ✅ | ✅ | Streamable HTTP and JSON-RPC batches |
+| [2024-11-05](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports) | ✅ | ✅ | HTTP+SSE with separate stream and message endpoints |
 
 ## Installation
 
@@ -115,10 +117,21 @@ again to open a new session.
 
 ### Handshake-era clients and session storage
 
-To keep serving all three revisions, set
-`protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"]` on the mount.
+To serve all five revisions, add the following option to the mount.
+
+```elixir
+protocol_versions: ~w(2026-07-28 2025-11-25 2025-06-18 2025-03-26 2024-11-05)
+```
+
 During `initialize`, the server accepts an enabled handshake revision or offers
-the first handshake revision in the list. Session storage is optional.
+the first enabled handshake revision for the transport. Session storage is optional.
+
+For `2024-11-05`, point the client at the mount URL (for example,
+`Client.connect(url, protocol_version: "2024-11-05")`). A GET opens the SSE
+stream and advertises the POST URL under the mount, such as
+`/mcp/messages?session_id=…`. Forward both paths to the Plug. In a multi-node
+deployment, route the POSTs to the node holding the stream. Closing the
+client closes its stream. The stdio client also accepts all five revisions.
 
 Legacy clients carry the method and tool arguments in the JSON body. If your
 upstream access policy relies on modern routing headers, keep the mount on
@@ -143,10 +156,10 @@ end
 ~~~
 
 - **Supervision and routing.** Start `{McpHouse.Server.SessionStore.Memory, name: MyApp.MCPSessions}` in your supervision tree. It stores sessions on one BEAM node until restart. Use sticky routing or supply a shared adapter.
-- **Session scope.** Each handshake session gets an opaque ID. Omitting `:sessions` keeps handshakes stateless. To require a session for every tool call, enable only handshake revisions.
+- **Session scope.** Each handshake session gets an opaque ID. Omitting `:sessions` keeps Streamable HTTP handshakes stateless. To require a session for every tool call, enable only handshake revisions.
 - **Identity.** Authenticate every request upstream. Return a stable, nonempty binary from the principal callback, such as a grant ID or an unambiguous issuer and subject pair. Give each mount its own namespace when sharing a backend.
 - **Expiry.** Idle sessions expire after 30 minutes and all sessions expire after 24 hours by default. Set `:idle_timeout` and `:max_lifetime` in milliseconds to change either limit. The memory store checks expiry on access and sweeps every 60 seconds.
-- **Follow-up requests and DELETE.** Send the negotiated revision and session ID with both. A successful DELETE returns 204. Work admitted before deletion or expiry may finish.
+- **Streamable HTTP follow-up requests and DELETE.** Send the negotiated revision and session ID with both. A successful DELETE returns 204. Work admitted before deletion or expiry may finish.
 
 | HTTP status | Session outcome |
 | --- | --- |

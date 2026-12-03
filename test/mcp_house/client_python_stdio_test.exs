@@ -6,7 +6,7 @@ defmodule McpHouse.ClientPythonStdioTest do
   @moduletag :python
   @sdk Path.expand("../../vendor/mcp-python-sdk", __DIR__)
 
-  for revision <- ["2026-07-28", "2025-11-25"] do
+  for revision <- ~w(2026-07-28 2025-11-25 2025-06-18 2025-03-26 2024-11-05) do
     @tag revision: revision
     test "lists and calls tools over reference stdio with #{revision}", %{revision: revision} do
       python = Path.join(System.get_env("MCP_PYTHON_SDK_PATH", @sdk), ".venv/bin/python")
@@ -34,8 +34,10 @@ defmodule McpHouse.ClientPythonStdioTest do
       assert_received {:progress, progress}
       assert progress == 1
 
-      assert {:ok, %{"content" => [%{"text" => "accepted stdio"}]}} =
-               Client.call_tool(client, "ask", %{})
+      if revision >= "2025-06-18" do
+        assert {:ok, %{"content" => [%{"text" => "accepted stdio"}]}} =
+                 Client.call_tool(client, "ask", %{})
+      end
 
       assert :ok = Client.close(client)
       assert {:error, :stdio_closed} = Client.list_tools(client)

@@ -9,6 +9,7 @@ defmodule McpHouse.Application do
   def start(_type, _args) do
     children = [
       {Task.Supervisor, name: McpHouse.Client.Operations},
+      {Registry, keys: :unique, name: McpHouse.LegacyStreams},
       {Registry, keys: :unique, name: McpHouse.Client.Subscriptions}
     ]
 

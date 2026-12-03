@@ -94,6 +94,34 @@ defmodule McpHouse.ServerPythonTest do
     run_python(sdk, "python_mcp_handshake.py", [url <> "/session"])
   end
 
+  for revision <- ~w(2024-11-05 2025-03-26 2025-06-18 2025-11-25) do
+    @tag :python
+    @tag revision: revision
+    test "Python negotiates #{revision} on a restricted mount", %{sdk: sdk, revision: revision} do
+      opts = [
+        name: "legacy",
+        version: "1",
+        protocol_versions: [revision],
+        tools: [
+          %{
+            name: "echo",
+            description: "Echo",
+            input_schema: %{"type" => "object"},
+            handler: &Router.echo/2
+          }
+        ]
+      ]
+
+      pid =
+        start_supervised!({Bandit, plug: {McpHouse.Server, opts}, ip: {127, 0, 0, 1}, port: 0},
+          id: :legacy
+        )
+
+      {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+      run_python(sdk, "python_mcp_handshake.py", ["http://127.0.0.1:#{port}/mcp", revision])
+    end
+  end
+
   @tag :python_server_contract
   test "Python SDK server wire tests pass against the mounted Plug", %{sdk: sdk, url: url} do
     run_python(sdk, "python_mcp_server_contract.py", [sdk, url])

@@ -3,6 +3,7 @@ Code.require_file("../support/sqlite_session_store.exs", __DIR__)
 defmodule McpHouse.ServerHandshakeTest do
   use ExUnit.Case, async: true
   import Plug.Conn
+  alias McpHouse.Client.SSE
   alias McpHouse.Server
   alias McpHouse.Server.SessionStore.Memory
   @older "2025-06-18"
@@ -177,12 +178,67 @@ defmodule McpHouse.ServerHandshakeTest do
     end
   end
 
-  test "the default mount declines both legacy handshakes", %{raw: raw} do
+  test "the default mount declines all legacy handshakes", %{raw: raw} do
     opts = Server.init(Keyword.drop(raw, [:protocol_versions, :sessions]))
 
-    for rev <- [@newer, @older] do
+    assert raw_request(opts, :get, nil, [{"accept", "text/event-stream"}]).status == 405
+
+    for rev <- [@newer, @older, "2025-03-26", "2024-11-05"] do
       assert req(opts, init_body(rev)).status == 400
     end
+  end
+
+  test "March clients can omit the version header and receive text tool output", %{raw: raw} do
+    opts = Server.init(Keyword.put(raw, :protocol_versions, ["2025-03-26"]))
+    id = open(opts, "2025-03-26")
+    call = rpc("tools/call", %{"name" => "echo"})
+    result = result(req(opts, call, nil, id))
+    refute Map.has_key?(result, "structuredContent")
+    assert [%{"text" => text}] = result["content"]
+    assert Jason.decode!(text) == %{"actor" => "alice"}
+
+    batch = [
+      rpc("ping"),
+      %{"jsonrpc" => "2.0", "method" => "notifications/initialized"},
+      %{rpc("unknown") | "id" => 8}
+    ]
+
+    tag = make_ref()
+    :ok = :telemetry.attach(tag, [:mcp_house, :server, :session], &__MODULE__.observe/4, self())
+    on_exit(fn -> :telemetry.detach(tag) end)
+    reply = req(opts, batch, nil, id)
+    assert_received {:session, _, %{operation: :initialized, outcome: :ok}}
+    assert [type] = get_resp_header(reply, "content-type")
+    assert type =~ "text/event-stream"
+    assert {events, ""} = SSE.feed("", reply.resp_body)
+
+    assert [%{"id" => 7, "result" => %{}}, %{"id" => 8, "error" => %{"code" => -32_601}}] =
+             Enum.map(events, &Jason.decode!/1)
+
+    assert req(opts, [Enum.at(batch, 1)], nil, id).status == 202
+    assert req(opts, batch, nil, id, "bob").status == 404
+    assert req(opts, :delete, nil, id).status == 204
+  end
+
+  test "the HTTP+SSE message endpoint validates the stream identifier before dispatch", %{
+    raw: raw
+  } do
+    opts = Server.init(Keyword.put(raw, :protocol_versions, ["2024-11-05"]))
+
+    for {suffix, status} <- [
+          {"", 400},
+          {"?session_id=invalid", 400},
+          {"?session_id=" <> String.duplicate("0", 32), 404}
+        ] do
+      conn =
+        Plug.Test.conn(:post, "/mcp/messages" <> suffix, Jason.encode!(rpc("ping")))
+        |> put_req_header("content-type", "application/json")
+        |> Server.call(opts)
+
+      assert conn.status == status
+    end
+
+    refute_received :invoked
   end
 
   test "an explicit modern-only mount declines older handshakes", %{raw: raw} do

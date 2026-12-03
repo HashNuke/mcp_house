@@ -61,8 +61,8 @@ defmodule McpHouse.Client.Stdio do
     end
   end
 
-  def handle_peer_requests(server, handler) do
-    GenServer.call(server, {:handle_requests, handler})
+  def handle_peer_requests(server, handler, revision \\ nil) do
+    GenServer.call(server, {:handle_requests, handler, revision})
   catch
     :exit, {:noproc, _call} -> {:error, :stdio_closed}
     :exit, {:normal, _call} -> {:error, :stdio_closed}
@@ -90,6 +90,7 @@ defmodule McpHouse.Client.Stdio do
            buffer: "",
            pending: %{},
            request_handler: nil,
+           batches: false,
            response_workers: %{}
          }}
 
@@ -99,8 +100,8 @@ defmodule McpHouse.Client.Stdio do
   end
 
   @impl true
-  def handle_call({:handle_requests, handler}, _from, state),
-    do: {:reply, :ok, %{state | request_handler: handler}}
+  def handle_call({:handle_requests, handler, revision}, _from, state),
+    do: {:reply, :ok, %{state | request_handler: handler, batches: revision == "2025-03-26"}}
 
   def handle_call(
         {:exchange, body, response, timeout, recipient, token, dispatched},
@@ -196,21 +197,33 @@ defmodule McpHouse.Client.Stdio do
 
   defp deliver(line, state) do
     case Jason.decode(line) do
-      {:ok, %{"jsonrpc" => "2.0", "id" => id, "result" => result}} when is_map(result) ->
+      {:ok, batch} when state.batches and is_list(batch) ->
+        Enum.reduce(batch, state, &deliver_message/2)
+
+      {:ok, message} ->
+        deliver_message(message, state)
+
+      _ ->
+        state
+    end
+  end
+
+  defp deliver_message(message, state) do
+    case message do
+      %{"jsonrpc" => "2.0", "id" => id, "result" => result} when is_map(result) ->
         %{state | pending: reply(state.pending, id, {:ok, result, []})}
 
-      {:ok, %{"jsonrpc" => "2.0", "id" => id, "error" => error}} when is_map(error) ->
+      %{"jsonrpc" => "2.0", "id" => id, "error" => error} when is_map(error) ->
         %{state | pending: reply(state.pending, id, {:error, {:rpc, error}})}
 
-      {:ok, %{"jsonrpc" => "2.0", "id" => id, "method" => method} = message}
+      %{"jsonrpc" => "2.0", "id" => id, "method" => method} = message
       when (is_integer(id) or is_binary(id)) and is_binary(method) ->
         answer_request(state, message)
 
-      {:ok, %{"method" => "notifications/cancelled", "params" => %{"requestId" => id}}} ->
+      %{"method" => "notifications/cancelled", "params" => %{"requestId" => id}} ->
         cancel_peer_request(state, id)
 
-      {:ok,
-       %{"method" => "notifications/progress", "params" => %{"progressToken" => token}} = message}
+      %{"method" => "notifications/progress", "params" => %{"progressToken" => token}} = message
       when not is_nil(token) ->
         forward_progress(state, message, token)
 
