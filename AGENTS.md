@@ -25,3 +25,7 @@ changes, establish coverage of the existing behavior before editing.
 
 Run `mix lint` (formatter check and strict Credo) and `mix test` before finishing
 a change.
+
+When support for a specific protocol version is added, the version support in the readme has to be updated.
+
+When adding any publicly callable modules/functions, also ensure to add docs and doctests to the code.
