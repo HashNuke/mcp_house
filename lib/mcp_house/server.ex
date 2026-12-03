@@ -44,6 +44,7 @@ defmodule McpHouse.Server do
       {200, [%{"type" => "text", "text" => "hello"}]}
   """
   @behaviour Plug
+  require Logger
   import Plug.Conn
   alias McpHouse.Server.Execution
   alias McpHouse.Server.Handshake
@@ -97,6 +98,7 @@ defmodule McpHouse.Server do
     %{
       info: %{name: Keyword.fetch!(opts, :name), version: Keyword.fetch!(opts, :version)},
       protocol: Handshake.configure(opts),
+      log: log_level!(Keyword.get(opts, :log, false)),
       handler_timeout: Execution.timeout!(Keyword.get(opts, :handler_timeout, :infinity)),
       origins: Keyword.get(opts, :allowed_origins, []),
       tools: registry,
@@ -104,6 +106,9 @@ defmodule McpHouse.Server do
       listing: Enum.map(tools, &descriptor/1)
     }
   end
+
+  defp log_level!(level) when level in [false, :debug], do: level
+  defp log_level!(_), do: raise(ArgumentError, "log must be false or :debug")
 
   defp descriptor(tool) do
     Map.merge(Map.take(tool, [:annotations]), %{
@@ -148,7 +153,37 @@ defmodule McpHouse.Server do
       {405, ["POST"]}
   """
   @impl true
-  def call(conn, opts) do
+  def call(conn, %{log: :debug} = opts) do
+    started = System.monotonic_time()
+    response = handle(conn, opts)
+
+    log_exchange(conn.method, response.status, started)
+    response
+  end
+
+  def call(conn, opts), do: handle(conn, opts)
+
+  defp log_exchange(verb, status, started) do
+    # A host formatter may output process metadata, including authenticated
+    # identities. Scope the summary to its own fields, then restore the caller.
+    metadata = :logger.get_process_metadata()
+
+    try do
+      :logger.unset_process_metadata()
+
+      Logger.debug(fn ->
+        duration =
+          System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
+
+        method = if verb in ["GET", "POST", "DELETE"], do: verb, else: "OTHER"
+        "MCP server request method=#{method} status=#{status} duration_us=#{duration}"
+      end)
+    after
+      if is_map(metadata), do: :logger.set_process_metadata(metadata)
+    end
+  end
+
+  defp handle(conn, opts) do
     case Transport.read(conn, opts.origins, opts.protocol.sessions != nil) do
       {:ok, conn, body} ->
         route(conn, opts, body)

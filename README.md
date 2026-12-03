@@ -188,6 +188,16 @@ Attach telemetry handlers to `[:mcp_house, :server, :session]` for an operation
 count and `[:mcp_house, :server, :execution]` for a duration in native time
 units. Both events carry only `:operation` and `:outcome` metadata.
 
+The server emits no request logs by default. To diagnose a particular mount,
+set its Plug option `log: :debug` and enable debug output in the host's
+Elixir Logger configuration. Each completed HTTP exchange emits one debug
+message with the HTTP verb category, status and elapsed microseconds. The
+measurement spans the Plug call through the adapter sending the response,
+including early rejection, timeouts and store outages. Requests terminated
+before a response completes have no completion log. The host controls
+formatting, filtering and destinations. Use the telemetry events above for
+per-operation measurements.
+
 ## Call an MCP tool
 
 Use the client from an Elixir application or a Phoenix context. Give it the
