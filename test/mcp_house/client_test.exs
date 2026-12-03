@@ -9,6 +9,8 @@ defmodule McpHouse.ClientTest do
   @prefix "io.modelcontextprotocol/"
 
   test "mirrors the Python reference request metadata and preserves pagination and RPC errors" do
+    version = to_string(Application.spec(:mcp_house, :vsn))
+
     url =
       endpoint(fn conn, request ->
         assert get_req_header(conn, "mcp-protocol-version") == [@revision]
@@ -17,7 +19,7 @@ defmodule McpHouse.ClientTest do
 
         assert %{
                  (@prefix <> "protocolVersion") => @revision,
-                 (@prefix <> "clientInfo") => %{"name" => "mcp_house"},
+                 (@prefix <> "clientInfo") => %{"name" => "mcp_house", "version" => ^version},
                  (@prefix <> "clientCapabilities") => %{}
                } = request["params"]["_meta"]
 

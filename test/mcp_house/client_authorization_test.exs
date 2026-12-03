@@ -77,6 +77,12 @@ defmodule McpHouse.ClientAuthorizationTest do
 
         case {conn.method, conn.request_path} do
           {"POST", "/mcp"} ->
+            {:ok, body, conn} = read_body(conn)
+            meta = Jason.decode!(body)["params"]["_meta"]
+
+            assert meta["io.modelcontextprotocol/clientInfo"]["version"] ==
+                     to_string(Application.spec(:mcp_house, :vsn))
+
             challenge =
               ~s(Basic realm="example, ignored", Bearer resource_metadata="#{origin}/oauth-meta", Basic realm="next", scope="wrong")
 

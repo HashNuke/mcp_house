@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-03
 
 ### Added
 
@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- The default MCP client identity reports the installed package version during connection and OAuth discovery.
 - HTTP-only applications can compile McpHouse without warnings about the optional stdio dependency `erlexec`.
 
 ## 0.1.0 - 2026-12-03

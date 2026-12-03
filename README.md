@@ -28,7 +28,7 @@ The HTTP server enables only `2026-07-28` by default. To accept a legacy revisio
 ```elixir
 def deps do
   [
-    {:mcp_house, "~> 0.1.0"}
+    {:mcp_house, "~> 0.5.0"}
   ]
 end
 ```

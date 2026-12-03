@@ -66,6 +66,8 @@ defmodule McpHouse.Client do
   @max_tool_pages 64
   @meta_prefix "io.modelcontextprotocol/"
 
+  @package_version Mix.Project.config()[:version]
+
   @derive {Inspect, except: [:bearer_token, :credentials, :session_id, :message_endpoint]}
   @enforce_keys [:endpoint, :timeout, :client_info]
   defstruct [
@@ -240,7 +242,10 @@ defmodule McpHouse.Client do
       endpoint: endpoint,
       timeout: Keyword.get(opts, :timeout, 30_000),
       client_info:
-        Keyword.get(opts, :client_info, %{"name" => "mcp_house", "version" => "0.1.0"}),
+        Keyword.get(opts, :client_info, %{
+          "name" => "mcp_house",
+          "version" => @package_version
+        }),
       bearer_token: Keyword.get(opts, :bearer_token),
       credentials: Credentials.new(opts),
       network_policy: Keyword.get(opts, :network_policy),

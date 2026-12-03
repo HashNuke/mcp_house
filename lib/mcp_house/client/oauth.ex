@@ -12,6 +12,8 @@ defmodule McpHouse.Client.OAuth do
 
   alias McpHouse.Client.{Deadline, HTTP, Limits}
 
+  @package_version Mix.Project.config()[:version]
+
   @derive {Inspect, only: [:resource, :issuer]}
   defstruct [
     :resource,
@@ -226,7 +228,10 @@ defmodule McpHouse.Client.OAuth do
         "params" => %{
           "_meta" => %{
             "io.modelcontextprotocol/protocolVersion" => version,
-            "io.modelcontextprotocol/clientInfo" => %{"name" => "mcp_house", "version" => "0.1.0"},
+            "io.modelcontextprotocol/clientInfo" => %{
+              "name" => "mcp_house",
+              "version" => @package_version
+            },
             "io.modelcontextprotocol/clientCapabilities" => %{}
           }
         }
