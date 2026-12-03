@@ -1,10 +1,17 @@
 defmodule McpHouse.Client.Operation do
   @moduledoc """
-  A client operation owned by the process that started it.
+  A handle for an asynchronous tool call or subscription.
+
+  `McpHouse.Client.start_tool_call/4` returns this handle directly.
+  `McpHouse.Client.subscribe/4` returns it in an `{:ok, operation}` tuple.
+  The process that starts the operation owns its lifetime. Use `await/2`
+  to collect its result and `cancel/1` to request cancellation. These
+  functions are also available through `McpHouse.Client`.
   """
 
   use GenServer
 
+  @typedoc "A handle returned when a client operation starts."
   @opaque t :: %__MODULE__{server: pid()}
   defstruct [:server, :format_result]
 
@@ -20,7 +27,13 @@ defmodule McpHouse.Client.Operation do
     %__MODULE__{server: server}
   end
 
-  @doc "Collects the operation's terminal result. A wait timeout leaves it running."
+  @doc """
+  Collects the operation's terminal result.
+
+  The timeout is in milliseconds and defaults to 5,000. Pass `:infinity`
+  to wait without a limit. A wait timeout returns `{:error, :await_timeout}`
+  and leaves the operation running. Collect a terminal result once.
+  """
   def await(%__MODULE__{server: server, format_result: format}, timeout \\ 5_000) do
     result = GenServer.call(server, {:await, timeout}, :infinity)
     if format, do: format.(result), else: result
@@ -29,7 +42,14 @@ defmodule McpHouse.Client.Operation do
     :exit, {:normal, _call} -> {:error, :operation_closed}
   end
 
-  @doc "Stops the operation and sends the protocol cancellation signal when applicable."
+  @doc """
+  Requests cancellation and sends a protocol cancellation signal when applicable.
+
+  Returns `:ok` for a successful cancellation or an already closed
+  operation. Cancellation can return an error if sending the notification
+  or cleaning up the stream fails. Use `await/2` to collect the terminal
+  result.
+  """
   def cancel(%__MODULE__{server: server}) do
     GenServer.call(server, :cancel, :infinity)
   catch

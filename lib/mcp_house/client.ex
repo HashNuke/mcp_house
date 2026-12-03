@@ -1,9 +1,51 @@
 defmodule McpHouse.Client do
   @moduledoc """
-  A client for MCP tools over Streamable HTTP, using protocol revisions 2026-07-28 and 2025-11-25.
+  Discover and call MCP servers from an Elixir application.
 
-  A connected client holds discovery information and can be shared across
-  processes. Each request opens and closes its own HTTP connection.
+  `connect/2` accepts a Streamable HTTP endpoint using revision `2026-07-28`
+  or `2025-11-25` and returns a client that holds the negotiated capabilities
+  and any session ID. HTTP requests open their own connections. A client can
+  be shared across processes when its callbacks can run there. Use
+  `connect_stdio/3` for a local subprocess.
+
+  Calls for resources, prompts, and completions return
+  `{:error, {:unsupported_capability, capability}}` when the server does not
+  advertise the required capability.
+
+  ## List and call a tool
+
+  This example uses Bandit to run a local `McpHouse.Server` on an ephemeral
+  port. Run it in an environment with Bandit installed, such as this project's
+  test environment. To talk to a running MCP server, pass its endpoint to
+  `connect/2`.
+
+      iex> echo = %{
+      ...>   name: "echo",
+      ...>   description: "Return the supplied text",
+      ...>   input_schema: %{
+      ...>     "type" => "object",
+      ...>     "required" => ["text"],
+      ...>     "properties" => %{"text" => %{"type" => "string"}}
+      ...>   },
+      ...>   handler: fn %{"text" => text}, _conn -> {:ok, text} end
+      ...> }
+      iex> opts = McpHouse.Server.init(name: "Example", version: "1.0", tools: [echo])
+      iex> plug = fn conn, _opts -> McpHouse.Server.call(conn, opts) end
+      iex> {:ok, listener} = Bandit.start_link(plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+      iex> {:ok, {_, port}} = ThousandIsland.listener_info(listener)
+      iex> try do
+      ...>   {:ok, client} = McpHouse.Client.connect("http://127.0.0.1:\#{port}/mcp")
+      ...>   {:ok, %{"tools" => [tool]}} = McpHouse.Client.list_tools(client)
+      ...>   {:ok, %{"content" => [%{"text" => text}]}} =
+      ...>     McpHouse.Client.call_tool(client, tool, %{"text" => "hello"})
+      ...>   operation = McpHouse.Client.start_tool_call(client, tool, %{"text" => "again"})
+      ...>   {:ok, %{"content" => [%{"text" => later}]}} = McpHouse.Client.await(operation)
+      ...>   :ok = McpHouse.Client.close(client)
+      ...>   {tool["name"], text, later}
+      ...> after
+      ...>   Supervisor.stop(listener)
+      ...> end
+      {"echo", "hello", "again"}
   """
 
   require Logger
@@ -51,15 +93,17 @@ defmodule McpHouse.Client do
   ]
 
   @doc """
-  Discovers the server at an HTTP or HTTPS MCP endpoint.
+  Discovers the server at an HTTP or HTTPS MCP endpoint and returns
+  `{:ok, client}` or `{:error, reason}`. Pass the MCP endpoint path, such
+  as `https://example.com/mcp`.
 
   Set `:timeout` to a positive number of milliseconds per operation (default
   30,000). Set `:client_info` to a map with string keys `"name"` and
   `"version"` to identify the host application.
 
-  Pass a :limits keyword list to tune :setup_timeout, :cleanup_timeout,
-  :stream_idle_timeout, :request_bytes, :response_bytes, :sse_frame_bytes,
-  and :sse_stream_bytes. Setup defaults to the operation timeout, cleanup
+  Pass a `:limits` keyword list to tune `:setup_timeout`, `:cleanup_timeout`,
+  `:stream_idle_timeout`, `:request_bytes`, `:response_bytes`, `:sse_frame_bytes`,
+  and `:sse_stream_bytes`. Setup defaults to the operation timeout, cleanup
   to at most 5 seconds, and open subscription idle time to 60 seconds. Body
   limits default to 8 MiB per request, 16 MiB per response, 1 MiB per SSE frame,
   and 32 MiB across an SSE stream and its resumptions.
@@ -69,39 +113,47 @@ defmodule McpHouse.Client do
   starts with the initialization handshake.
 
   For a protected HTTP endpoint, pass a token or zero-arity token provider
-  as :bearer_token. A provider supplies the current token on each request.
-  When using :limits or :network_policy, the bearer provider and stream
+  as `:bearer_token`. A provider supplies the current token on each request.
+  When using `:limits` or `:network_policy`, the bearer provider and stream
   callbacks run in worker processes within the active deadline.
-  Supply static custom :headers or a unary :request_headers provider returning
-  {:ok, headers} or {:error, reason}, where reason is an atom. The client
+  Supply static custom `:headers` or a unary `:request_headers` provider returning
+  `{:ok, headers}` or `{:error, reason}`, where reason is an atom. The client
   validates header names and values and scopes them to the configured endpoint.
-  Set :header_max_bytes to change the combined credential header limit (8192
-  by default). A :cleanup_headers provider separately authorizes retirement
+  Set `:header_max_bytes` to change the combined credential header limit (8192
+  by default). A `:cleanup_headers` provider separately authorizes retirement
   requests with a complete set of existing headers. Use a saved snapshot in
   this provider so it can retire a session without renewing its credentials.
   When using scoped headers, admission, or a bounded bearer provider,
   retirement requires this grant.
 
-  Pass a :network_policy keyword list to require verified HTTPS and public
-  addresses. Pass :allow_endpoint to check the endpoint URI before resolution.
-  An optional unary :resolver returns {:ok, addresses} with IPv4
+  Pass a `:network_policy` keyword list to require verified HTTPS and public
+  addresses. Inside that list, set `:allow_endpoint` to check the URI before
+  resolution. An optional unary `:resolver` returns `{:ok, addresses}` with IPv4
   or IPv6 tuples. Every returned address must pass the policy before dialing.
-  Supply a binary :allow_address callback (endpoint URI and address) to define
+  Supply an `:allow_address` callback of arity two (endpoint URI and address) to define
   the permitted HTTPS addresses. These callbacks run in a worker process
-  within the request budget. The :cacerts option supplies trusted DER CA
-  certificates. Set :allow_loopback_http to true for local test fixtures.
+  within the request budget. The `:cacerts` option supplies trusted DER CA
+  certificates. Set `:allow_loopback_http` to `true` for local test fixtures.
 
-  Set :on_elicitation to a unary handler that accepts the server's request
-  parameters and returns a map with action accept, decline, or cancel.
-  Include content in an accepted form answer. Set :input_max_rounds to
+  Set `:on_elicitation` to a unary handler that accepts the server's request
+  parameters and returns a map with an `"action"` of `"accept"`, `"decline"`,
+  or `"cancel"`. Include `"content"` in an accepted form answer. Set `:input_max_rounds` to
   limit modern continuations (default 10).
 
-  Set :admit to a function receiving the HTTP request context immediately
-  before the write. Return :ok or {:error, reason}, where reason is an atom.
-  The context includes the endpoint, HTTP and RPC methods, session ID, and
-  purpose (:operation, :resume, or :cleanup). The context flags resumed
-  requests with :resuming?. Header and admission callbacks
-  run in worker processes. Retirement uses :cleanup_headers for admission.
+  Set `:admit` to a function receiving the HTTP request context immediately
+  before the write. Return `:ok` or `{:error, reason}`, where reason is an atom.
+  The context includes `:endpoint`, `:http_method`, `:rpc_method`, `:session_id`,
+  the monotonic `:deadline` in milliseconds, and `:purpose`
+  (`:operation`, `:resume`, or `:cleanup`). The context flags resumed requests
+  with `:resuming?`. Header and admission callbacks run in worker processes.
+  Retirement uses `:cleanup_headers` for admission.
+
+      iex> McpHouse.Client.connect("ftp://example.com/mcp")
+      {:error, :invalid_endpoint}
+
+      iex> McpHouse.Client.connect("https://mcp.example/mcp",
+      ...>   network_policy: [allow_endpoint: fn uri -> uri.host == "internal.example" end])
+      {:error, {:network_policy, :endpoint_denied}}
   """
   def connect(url, opts \\ []) when is_binary(url) do
     with {:ok, endpoint} <- parse_endpoint(url),
@@ -120,8 +172,13 @@ defmodule McpHouse.Client do
   @doc """
   Launches an MCP server over stdio. The calling process owns its lifetime.
 
-  Pass an executable path or an executable name on PATH, plus its arguments
-  as a list of strings. See connect/2 for protocol and timeout options.
+  Pass an executable path or an executable name on PATH and its arguments
+  as a list of strings. The optional `:erlexec` dependency enables this
+  transport. The result is `{:ok, client}` after protocol negotiation.
+  See `connect/2` for protocol selection and timeout options.
+
+      iex> McpHouse.Client.connect_stdio("")
+      {:error, :stdio_executable_not_found}
   """
   def connect_stdio(executable, arguments \\ [], opts \\ [])
       when is_binary(executable) and is_list(arguments) do
@@ -180,8 +237,9 @@ defmodule McpHouse.Client do
   defp ensure_deadline(client), do: client
 
   @doc """
-  Lists one page of tools. Pass the previous result's `"nextCursor"` as
-  `:cursor` to fetch another page.
+  Returns `{:ok, %{"tools" => tools}}` for one page of tools. If the result
+  includes a `"nextCursor"`, pass it as `:cursor` to fetch the next page.
+  Each tool definition can be passed directly to `call_tool/4`.
   """
   def list_tools(%__MODULE__{} = client, opts \\ []) do
     case request(client, "tools/list", cursor_params(opts), [], %{}) do
@@ -194,27 +252,57 @@ defmodule McpHouse.Client do
     end
   end
 
-  @doc "Lists one page of resources. Pass the previous nextCursor as :cursor."
+  @doc """
+  Returns `{:ok, page}` with one page of available resources under the
+  `"resources"` key.
+
+  Pass the previous result's `"nextCursor"` as `:cursor` to fetch another
+  page. Requires the server's `"resources"` capability.
+  """
   def list_resources(%__MODULE__{} = client, opts \\ []) do
     feature_request(client, "resources", "resources/list", cursor_params(opts))
   end
 
-  @doc "Lists one page of resource templates. Pass the previous nextCursor as :cursor."
+  @doc """
+  Returns `{:ok, page}` with one page of URI templates under the
+  `"resourceTemplates"` key.
+
+  Pass the previous result's `"nextCursor"` as `:cursor` to fetch another
+  page. Expand a template to a resource URI before passing it to
+  `read_resource/2`.
+  """
   def list_resource_templates(%__MODULE__{} = client, opts \\ []) do
     feature_request(client, "resources", "resources/templates/list", cursor_params(opts))
   end
 
-  @doc "Reads the resource at the specified URI."
+  @doc """
+  Reads a resource by its URI and returns `{:ok, result}` on success.
+
+  The `"contents"` list can contain text entries with `"text"` or binary
+  entries with a Base64-encoded `"blob"`. The URI is sent to the connected
+  MCP server.
+  """
   def read_resource(%__MODULE__{} = client, uri) when is_binary(uri) do
     feature_request(client, "resources", "resources/read", %{"uri" => uri}, uri)
   end
 
-  @doc "Lists one page of prompts. Pass the previous nextCursor as :cursor."
+  @doc """
+  Returns `{:ok, page}` with one page of prompt definitions under the
+  `"prompts"` key.
+
+  Pass the previous result's `"nextCursor"` as `:cursor` to fetch another
+  page. Use `get_prompt/3` with a listed name to render it.
+  """
   def list_prompts(%__MODULE__{} = client, opts \\ []) do
     feature_request(client, "prompts", "prompts/list", cursor_params(opts))
   end
 
-  @doc "Renders a named prompt with a map of string arguments."
+  @doc """
+  Renders a named prompt with a map of string arguments.
+
+  Returns `{:ok, result}` with a `"messages"` list. Arguments
+  default to an empty map. Requires the server's `"prompts"` capability.
+  """
   def get_prompt(%__MODULE__{} = client, name, arguments \\ %{})
       when is_binary(name) and is_map(arguments) do
     feature_request(
@@ -229,8 +317,17 @@ defmodule McpHouse.Client do
   @doc """
   Completes an argument for a prompt or resource template.
 
-  Pass the MCP reference and argument as maps. Use the context_arguments option
-  to include previously resolved argument values.
+  Pass a string-keyed MCP reference and an argument map with `"name"` and
+  `"value"`. Use `:context_arguments` to include previously resolved argument
+  values. Returns `{:ok, result}` with candidates under `"completion"`.
+
+  ```elixir
+  McpHouse.Client.complete(
+    client,
+    %{"type" => "ref/prompt", "name" => "greet"},
+    %{"name" => "person", "value" => "Ad"}
+  )
+  ```
   """
   def complete(%__MODULE__{} = client, reference, argument, opts \\ [])
       when is_map(reference) and is_map(argument) do
@@ -259,20 +356,21 @@ defmodule McpHouse.Client do
   end
 
   @doc """
-  Calls a tool with a map of arguments and returns the MCP result as a map.
+  Calls a tool with a map of arguments and returns `{:ok, result}` or
+  `{:error, reason}`.
 
   Tool execution errors arrive in the result's `"isError"` field. JSON-RPC
-  errors return `{:error, {:rpc, error}}`. Use `:progress_token` to request
-  progress notifications. The client consumes those events while waiting for
-  the final tool result.
+  errors return `{:error, {:rpc, error}}` by default. Pass `:on_progress` to
+  receive progress parameter maps while the call runs. Supply an explicit
+  `:progress_token` when you need to correlate those notifications yourself.
 
-  Pass a tool definition from list_tools/2 to send annotated parameter
-  headers on the first attempt. On a 2026-07-28 header mismatch, the client
+  Pass a tool definition from `list_tools/2` to send annotated parameter
+  headers on the first attempt. On a `2026-07-28` header mismatch, the client
   looks up the current definition and retries once if the headers changed.
 
-  On HTTP, set :submission_errors to true to classify failures as
-  :not_submitted, :remote_error, or :outcome_unknown in an
-  {:error, {category, reason}} tuple. Pass :timeout to override the
+  On HTTP, set `:submission_errors` to `true` to classify failures as
+  `:not_submitted`, `:remote_error`, or `:outcome_unknown` in an
+  `{:error, {category, reason}}` tuple. Pass `:timeout` to override the
   operation timeout for this call.
   """
   def call_tool(%__MODULE__{} = client, tool, arguments, opts \\ []) when is_map(arguments) do
@@ -340,11 +438,17 @@ defmodule McpHouse.Client do
   end
 
   @doc """
-  Opens a Streamable HTTP subscription and delivers matching notification maps
-  to a callback. The on_ready option receives the supported filter once the
-  stream is open. Close the returned operation with cancel/1.
+  Starts a Streamable HTTP subscription and delivers matching notification
+  maps to `on_event`. Returns `{:ok, operation}` once the operation starts.
+  The `:on_ready` callback receives the supported filter when the stream is
+  ready. On revision `2026-07-28`, `on_event` also receives the
+  `"notifications/subscriptions/acknowledged"` notification. Use `cancel/1`
+  to stop the subscription and `await/2` to read its terminal result.
 
-  Open one subscription per session on 2025-11-25.
+  Filters take string keys such as `"toolsListChanged"`, `"promptsListChanged"`,
+  or `"resourcesListChanged"` with value `true`. For updates to specific
+  resources, pass a list of URIs under `"resourceSubscriptions"`.
+  Open one subscription per session on revision `2025-11-25`.
   """
   def subscribe(%__MODULE__{endpoint: %URI{}} = client, filter, on_event, opts \\ [])
       when is_map(filter) and is_function(on_event, 1) do
@@ -474,10 +578,11 @@ defmodule McpHouse.Client do
   end
 
   @doc """
-  Starts a tool call. Use await/2 or cancel/1 to collect or stop it.
+  Starts a tool call in the background and returns a `McpHouse.Client.Operation`.
 
-  Callbacks and a bearer token provider must be callable from another process.
-  Use a token string when the credential only lives in the initiating process.
+  Accepts the same tool, arguments and options as `call_tool/4`. Use
+  `await/2` to collect the result or `cancel/1` to stop the operation.
+  Callbacks and bearer token providers must work from another process.
   """
   def start_tool_call(%__MODULE__{} = client, tool, arguments, opts \\ []) do
     submission = new_submission(client, opts)
@@ -526,10 +631,20 @@ defmodule McpHouse.Client do
     end
   end
 
-  @doc "Waits for an operation. A wait timeout leaves it running."
+  @doc """
+  Collects the terminal result of a tool call or subscription.
+
+  The wait defaults to 5,000 milliseconds. You can pass `:infinity` to
+  wait until the operation finishes. A wait timeout returns
+  `{:error, :await_timeout}` and leaves the operation running.
+  """
   defdelegate await(operation, timeout \\ 5_000), to: Operation
 
-  @doc "Cancels an operation and releases its stream."
+  @doc """
+  Stops an operation and releases its stream. Returns `:ok` or a cleanup
+  error. Use `await/2` to collect the terminal tool or subscription result.
+  An operation that completed before cancellation retains its result.
+  """
   defdelegate cancel(operation), to: Operation
 
   defp notify_cancelled(%{protocol_version: @revision, endpoint: %URI{}}), do: :ok
@@ -647,8 +762,11 @@ defmodule McpHouse.Client do
   defp find_tool_on_next_page(_client, _name, _cursor, _seen), do: :error
 
   @doc """
-  Terminates a server-assigned HTTP session. Returns `:ok` for stateless
-  clients or when the server does not allow explicit termination.
+  Terminates a server-assigned HTTP session or stops the stdio subprocess.
+
+  Returns `:ok` on success, for a stateless HTTP client, or if the server
+  does not support session termination. If scoped cleanup is configured,
+  the cleanup provider must authorize the HTTP DELETE.
   """
   def close(%__MODULE__{endpoint: {:stdio, transport}}), do: Stdio.close(transport)
   def close(%__MODULE__{session_id: nil}), do: :ok

@@ -1,21 +1,45 @@
 defmodule McpHouse.Server do
   @moduledoc """
-  A stateless JSON-response MCP Plug for revision 2026-07-28.
+  A Plug that serves MCP tools over stateless Streamable HTTP using revision
+  `2026-07-28`. It handles discovery, tool listing, and tool calls through
+  HTTP POST with JSON responses.
 
-  Configure `:name`, `:version`, and an ordered `:tools` list. Each tool
-  supplies `:name`, `:description`, a string-keyed JSON `:input_schema`,
-  and a two-argument `:handler`. The handler receives validated arguments
-  and the connection (including host authentication assigns), and returns
-  `{:ok, value}` or `{:error, value}`. Supply UTF-8 text or a JSON object.
-  Objects appear in both structuredContent and text content.
+  Forward the MCP path to this module with the tool options described in
+  `init/1`. The host supplies the HTTP listener and authenticates requests
+  before forwarding them. Handlers receive the connection and can use its
+  authentication assigns for authorization.
 
-  Optional tool `:annotations` appear in the listing. Set `:tool_visible?`
-  to a function of tool name and connection to apply the host's catalog policy
-  to both listing and direct invocation.
+  ## Invoke a tool with Plug.Test
 
-  Hosts own authentication and listener supervision. Set `:allowed_origins`
-  to the exact browser origins permitted to call the endpoint. Requests
-  without an Origin header are accepted.
+      iex> echo = %{
+      ...>   name: "echo",
+      ...>   description: "Return the supplied text",
+      ...>   input_schema: %{
+      ...>     "type" => "object",
+      ...>     "properties" => %{"text" => %{"type" => "string"}},
+      ...>     "required" => ["text"]
+      ...>   },
+      ...>   handler: fn %{"text" => text}, _conn -> {:ok, text} end
+      ...> }
+      iex> opts = McpHouse.Server.init(name: "Example", version: "1.0", tools: [echo])
+      iex> body = Jason.encode!(%{
+      ...>   jsonrpc: "2.0", id: 1, method: "tools/call",
+      ...>   params: %{name: "echo", arguments: %{text: "hello"}, _meta: %{
+      ...>     "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+      ...>     "io.modelcontextprotocol/clientCapabilities" => %{}
+      ...>   }}
+      ...> })
+      iex> conn = (
+      ...>   Plug.Test.conn(:post, "/mcp", body)
+      ...>   |> Plug.Conn.put_req_header("content-type", "application/json")
+      ...>   |> Plug.Conn.put_req_header("accept", "application/json")
+      ...>   |> Plug.Conn.put_req_header("mcp-protocol-version", "2026-07-28")
+      ...>   |> Plug.Conn.put_req_header("mcp-method", "tools/call")
+      ...>   |> Plug.Conn.put_req_header("mcp-name", "echo")
+      ...>   |> McpHouse.Server.call(opts)
+      ...> )
+      iex> {conn.status, get_in(Jason.decode!(conn.resp_body), ["result", "content"])}
+      {200, [%{"type" => "text", "text" => "hello"}]}
   """
   @behaviour Plug
   import Plug.Conn
@@ -25,6 +49,34 @@ defmodule McpHouse.Server do
   @revision "2026-07-28"
   @info "io.modelcontextprotocol/serverInfo"
 
+  @doc """
+  Compiles the tool registry and input schemas from the router options.
+
+  Supply `:name`, `:version`, and an ordered `:tools` list. Each tool is a
+  map with `:name`, `:description`, a string-keyed JSON `:input_schema`
+  with type `"object"`, and a `:handler` function of two arguments. Tool
+  names must be unique. Pass the returned configuration to `call/2`.
+
+  The handler receives the validated arguments and the `Plug.Conn`. Return
+  `{:ok, value}` for success or `{:error, value}` for a tool error. A UTF-8
+  string becomes text content. A JSON object appears in both
+  `"structuredContent"` and the JSON-encoded text content. An optional
+  `:annotations` map is included in the tool listing. A schema property
+  annotated with `"x-mcp-header"` requires the matching MCP parameter header
+  when the caller provides that argument.
+
+  Set `:tool_visible?` to a function of tool name and connection that returns
+  `true` for tools the caller may list or invoke. Set `:allowed_origins` to
+  the exact browser origins that may call the endpoint. Requests without an
+  Origin header are accepted.
+
+      iex> tool = %{
+      ...>   name: "echo", description: "Echo", input_schema: %{"type" => "object"},
+      ...>   handler: fn args, _conn -> {:ok, args} end
+      ...> }
+      iex> McpHouse.Server.init(name: "Example", version: "1", tools: [tool, tool])
+      ** (ArgumentError) duplicate MCP tool name
+  """
   @impl true
   def init(opts) do
     tools = Keyword.fetch!(opts, :tools)
@@ -58,6 +110,21 @@ defmodule McpHouse.Server do
     {name, %{headers: Headers.compile(schema), validator: JSV.build!(schema), handler: handler}}
   end
 
+  @doc """
+  Handles an MCP request and returns the connection with its response sent.
+
+  JSON-RPC requests require an `application/json` body and an Accept header
+  allowing JSON. The `Mcp-Protocol-Version` and `Mcp-Method` headers must
+  match the request. Tool calls also carry `Mcp-Name` and any parameter
+  headers required by the tool schema. When the Plug reads the body directly
+  it enforces a 1 MiB limit. With `Plug.Parsers` upstream, configure the body
+  limit on that parser.
+
+      iex> opts = McpHouse.Server.init(name: "Example", version: "1", tools: [])
+      iex> conn = Plug.Test.conn(:get, "/mcp") |> McpHouse.Server.call(opts)
+      iex> {conn.status, Plug.Conn.get_resp_header(conn, "allow")}
+      {405, ["POST"]}
+  """
   @impl true
   def call(conn, opts) do
     case Transport.read(conn, opts.origins) do

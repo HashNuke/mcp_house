@@ -1,10 +1,14 @@
 defmodule McpHouse do
   @moduledoc """
-  Documentation for `McpHouse`.
+  Model Context Protocol servers and clients for Elixir.
+
+  Mount `McpHouse.Server` in a Plug or Phoenix router to expose Elixir
+  functions as MCP tools. Use `McpHouse.Client` to discover and call tools
+  on an MCP server over Streamable HTTP or the optional stdio transport.
   """
 
   @doc """
-  Hello world.
+  Returns the atom `:world`.
 
   ## Examples
 

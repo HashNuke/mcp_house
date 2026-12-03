@@ -1,0 +1,7 @@
+defmodule McpHouse.PublicDocsTest do
+  use ExUnit.Case, async: true
+
+  doctest McpHouse.Client
+  doctest McpHouse.Client.OAuth
+  doctest McpHouse.Server
+end

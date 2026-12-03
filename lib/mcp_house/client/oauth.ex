@@ -2,9 +2,12 @@ defmodule McpHouse.Client.OAuth do
   @moduledoc """
   OAuth discovery and authorization-code flow for an HTTP MCP resource.
 
-  The host selects the trusted issuer, supplies an OAuth client ID and redirect
-  URI, handles consent and the callback, and owns token storage. Pass the access
-  token to McpHouse.Client.connect/2 through its bearer_token option.
+  Call `discover/2` with the MCP endpoint and a trusted issuer. Use
+  `begin_authorization/2` to build the browser URL, keep the returned
+  transaction for the callback, and pass the callback parameters to
+  `exchange_code/2`. The host supplies the registered client ID and redirect
+  URI, presents the consent flow, and owns token storage. Pass the resulting
+  access token to `McpHouse.Client.connect/2` as `:bearer_token`.
   """
 
   alias McpHouse.Client.{Deadline, HTTP, Limits}
@@ -23,7 +26,14 @@ defmodule McpHouse.Client.OAuth do
   ]
 
   defmodule Transaction do
-    @moduledoc false
+    @moduledoc """
+    Pending authorization state returned by
+    `McpHouse.Client.OAuth.begin_authorization/2`.
+
+    Keep the transaction on the host until the matching browser callback.
+    Pass it back to `McpHouse.Client.OAuth.exchange_code/2` to validate the
+    callback and perform the token exchange.
+    """
     @derive {Inspect, only: [:oauth]}
     defstruct [:oauth, :client_id, :redirect_uri, :verifier, :state]
   end
@@ -31,9 +41,16 @@ defmodule McpHouse.Client.OAuth do
   @doc """
   Discovers metadata for a protected MCP URL and a caller-selected issuer.
 
-  Pass the same :network_policy used by McpHouse.Client.connect/2 to validate
-  the destination of every discovery, token exchange, and refresh request.
-  Supply :limits to bound setup and the size of requests and responses.
+  Supply the trusted issuer URL in `:issuer`. Discovery checks that the
+  protected resource lists that issuer and that its metadata supports
+  PKCE with `S256`. Returns `{:ok, oauth}` or `{:error, reason}`.
+
+  Pass the same `:network_policy` used by `McpHouse.Client.connect/2` to
+  validate destinations for discovery, token exchange, and refresh.
+  Supply `:limits` to bound setup and request and response sizes.
+
+      iex> McpHouse.Client.OAuth.discover("https://mcp.example/mcp", issuer: "http://auth.example")
+      {:error, :invalid_oauth_url}
   """
   def discover(resource, opts) when is_binary(resource) do
     timeout = Keyword.get(opts, :timeout, 30_000)
@@ -57,7 +74,28 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  @doc "Builds the browser URL and an opaque transaction for validating the callback."
+  @doc """
+  Builds a browser authorization URL and a transaction for the callback.
+
+  Pass a nonempty `:client_id` and the registered `:redirect_uri`. If
+  `:scope` is omitted, the resource's discovered scope is used. Returns
+  `{:ok, url, transaction}`. Redirect the user to the URL and keep the
+  transaction on the host.
+
+  The example supplies metadata directly so it can run locally.
+
+      iex> oauth = %McpHouse.Client.OAuth{
+      ...>   resource: "https://mcp.example/mcp",
+      ...>   authorize: URI.new!("https://auth.example/authorize")
+      ...> }
+      iex> {:ok, url, transaction} = McpHouse.Client.OAuth.begin_authorization(oauth,
+      ...>   client_id: "example", redirect_uri: "https://app.example/callback")
+      iex> params = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      iex> {params["client_id"], params["code_challenge_method"], params["resource"]}
+      {"example", "S256", "https://mcp.example/mcp"}
+      iex> McpHouse.Client.OAuth.exchange_code(transaction, %{"code" => "example"})
+      {:error, :invalid_oauth_callback}
+  """
   def begin_authorization(%__MODULE__{} = oauth, opts) do
     with client_id when is_binary(client_id) and client_id != "" <- Keyword.get(opts, :client_id),
          redirect when is_binary(redirect) <- Keyword.get(opts, :redirect_uri),
@@ -90,7 +128,15 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  @doc "Validates the callback state and issuer and exchanges the authorization code for tokens."
+  @doc """
+  Exchanges an authorization code after validating the browser callback.
+
+  Pass the transaction returned by `begin_authorization/2` and a map with
+  string keys `"state"` and `"code"`. Include the actual `"iss"` callback
+  parameter when supplied. An issuer that advertises issuer identification
+  requires this parameter. Returns `{:ok, tokens}` with an `"access_token"`
+  or `{:error, reason}`.
+  """
   def exchange_code(%Transaction{} = transaction, callback) when is_map(callback) do
     case callback do
       %{"state" => state, "code" => code}
@@ -112,7 +158,13 @@ defmodule McpHouse.Client.OAuth do
     end
   end
 
-  @doc "Obtains a new access token using a refresh token held by the host."
+  @doc """
+  Requests a new access token from the discovered token endpoint.
+
+  Pass the same OAuth client ID and the refresh token stored by the host.
+  Returns `{:ok, tokens}` on success. Use a replacement refresh token when
+  the issuer includes one in the returned map.
+  """
   def refresh(%__MODULE__{} = oauth, client_id, refresh_token)
       when is_binary(client_id) and is_binary(refresh_token) do
     token_request(oauth, client_id, %{

@@ -6,7 +6,8 @@ clients for Elixir.
 McpHouse is meant to drop into any Plug application, including Phoenix,
 so a project can expose MCP servers and talk to MCP servers.
 
-> Status: the Streamable HTTP client is available for MCP revisions 2026-07-28 and 2025-11-25.
+> The Streamable HTTP server supports MCP revision `2026-07-28`. The client
+> supports revisions `2026-07-28` and `2025-11-25`.
 
 ## Installation
 
@@ -103,7 +104,8 @@ end
 
 The client accepts JSON and SSE replies over Streamable HTTP. A tool execution
 error is reported in the result's `"isError"` field. A JSON-RPC error returns
-`{:error, {:rpc, error}}`. See the [client milestone](docs/milestones/client.md)
+`{:error, {:rpc, error}}`. See the
+[client milestone](https://github.com/HashNuke/mcp_house/blob/main/docs/milestones/client.md)
 for the Python interoperability suite.
 
 The client defaults to automatic negotiation. To start directly with the
@@ -128,7 +130,8 @@ end
 
 Calls by name still work. If the server rejects a modern call with a header
 mismatch, McpHouse refreshes the tool definition and retries once when the
-headers change. See the [tool header milestone](docs/milestones/client-tool-headers.md)
+headers change. See the
+[tool header milestone](https://github.com/HashNuke/mcp_house/blob/main/docs/milestones/client-tool-headers.md)
 for the interoperability checks.
 
 ## Resources, prompts, and completions
@@ -182,13 +185,14 @@ to obtain a replacement token. Discovery accepts resource metadata URLs on
 the MCP endpoint's origin and uses HTTPS for remote endpoints.
 
 For a hosted HTTP client, pass `network_policy: []` to require verified
-HTTPS and public destination addresses. Use `allow_endpoint:` to approve the
-endpoint URI before DNS resolution. A custom resolver can return IPv4
-and IPv6 tuples. McpHouse validates the results before connecting and
-preserves the original hostname for TLS and HTTP. Supply an
-`allow_address: fn endpoint, address -> ... end` policy when the host needs
-to allow specific private addresses. Pass the same policy to OAuth discovery
-to cover its metadata and token requests.
+HTTPS and public destination addresses. Set options inside the
+`network_policy:` list. For example, pass
+`network_policy: [allow_endpoint: fn uri -> uri.host == "mcp.example.com" end]`
+to approve the endpoint before DNS resolution. A custom resolver can return
+IPv4 and IPv6 tuples. McpHouse validates the results before connecting and
+preserves the original hostname for TLS and HTTP. Set `:allow_address`
+inside the same list when the host needs to allow specific private addresses.
+Pass the same policy to OAuth discovery to cover its metadata and token requests.
 
 Use `headers:` for static custom headers and `request_headers:` for a unary
 provider that returns `{:ok, headers}` or `{:error, reason}`. The provider
