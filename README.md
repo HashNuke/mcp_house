@@ -13,7 +13,7 @@ Turn functions in your Elixir app into tools that AI clients can call through th
 
 ## MCP protocol support
 
-The HTTP server defaults to the stateless revision. Set `:protocol_versions` on a mount to enable handshake clients.
+The HTTP server enables all three revisions by default. Use `:protocol_versions` to restrict an individual mount.
 
 - ✅ **`2026-07-28`** — server and client · stateless requests
 - ✅ **`2025-11-25`** — server and client · initialize handshake
@@ -116,9 +116,9 @@ again to open a new session.
 
 All three revisions work without session storage. During `initialize`, the
 server accepts an enabled handshake revision or offers the first enabled
-handshake revision in the configured list.
+handshake revision (by default, `2025-11-25`).
 
-Set `:protocol_versions` to choose which revisions a mount accepts. For example, use
+Set `:protocol_versions` to restrict a mount. For example, use
 `protocol_versions: ["2026-07-28"]` if an upstream access policy relies on
 the modern `Mcp-Method`, `Mcp-Name`, or `Mcp-Param-*` headers. The 2025
 handshakes carry the method and tool arguments in the JSON body.
@@ -132,7 +132,6 @@ end
 
 # Merge these options into the existing MCP mount options.
 [
-  protocol_versions: ["2026-07-28", "2025-11-25", "2025-06-18"],
   sessions: [
     namespace: "public-catalog",
     principal: &MyApp.MCPIdentity.principal/1,
