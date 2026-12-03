@@ -12,6 +12,8 @@ defmodule McpHouse.Server.SessionStore.Contract do
         {:ok, first} = mod.open(ref, "a", owner, "v", 20, 40)
         {:ok, second} = mod.open(ref, "a", owner, "v", 20, 40)
         refute first == second
+        assert {:error, :not_found} = mod.admit(ref, "a", <<255>>, owner, "v", :request)
+        assert {:error, :wrong_revision} = mod.close(ref, "a", first, owner, <<255>>)
         assert {:error, :not_found} = mod.admit(ref, "a", first, <<0, 255, 2>>, "v", :request)
         assert :ok = mod.close(ref, "a", first, owner, "v")
         assert :ok = mod.admit(ref, "a", second, owner, "v", :request)

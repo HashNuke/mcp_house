@@ -1,4 +1,5 @@
 """Independent transactional adapter fixture with a database-owned test clock."""
+import base64
 import secrets
 import sqlite3
 import sys
@@ -22,7 +23,7 @@ def transact(db, operation, args):
         ns, owner, rev, idle, lifetime = args
         sid = secrets.token_urlsafe(32)
         db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,0)",
-                   (ns, sid, owner, rev, int(idle), now+int(lifetime),
+                   (ns, base64.b64encode(sid.encode()).decode(), owner, rev, int(idle), now+int(lifetime),
                     now+min(int(idle), int(lifetime))))
         return "id " + sid
 
