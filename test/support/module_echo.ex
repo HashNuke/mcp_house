@@ -1,4 +1,5 @@
 defmodule McpHouse.Test.ModuleEcho do
+  @moduledoc false
   use McpHouse.Server, name: "reference echo", version: "1"
 
   @impl McpHouse.Server

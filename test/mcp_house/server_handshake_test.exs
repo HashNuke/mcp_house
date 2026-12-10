@@ -4,8 +4,8 @@ defmodule McpHouse.ServerHandshakeTest do
   use ExUnit.Case, async: true
   import Plug.Conn
   alias McpHouse.Client.SSE
-  alias McpHouse.Server
   alias McpHouse.Server.SessionStore.Memory
+  alias McpHouse.Test.ConfigurableServer
   @older "2025-06-18"
   @newer "2025-11-25"
   setup do
@@ -25,7 +25,7 @@ defmodule McpHouse.ServerHandshakeTest do
       version: "1",
       protocol_versions: [@newer, @older],
       sessions: session,
-      tools: [
+      fixture_tools: [
         %{
           name: "echo",
           description: "Echo",
@@ -38,7 +38,7 @@ defmodule McpHouse.ServerHandshakeTest do
       ]
     ]
 
-    %{opts: Server.init(opts), raw: opts, clock: clock, store: store}
+    %{opts: ConfigurableServer.init(opts), raw: opts, clock: clock, store: store}
   end
 
   defp rpc(method, params \\ %{}),
@@ -68,7 +68,7 @@ defmodule McpHouse.ServerHandshakeTest do
         if val, do: put_req_header(acc, name, val), else: acc
       end)
 
-    Server.call(conn, opts)
+    ConfigurableServer.call(conn, opts)
   end
 
   defp result(conn), do: Jason.decode!(conn.resp_body)["result"]
@@ -154,7 +154,9 @@ defmodule McpHouse.ServerHandshakeTest do
     :ok = adapter.create(db)
 
     mount = fn ->
-      raw |> Keyword.update!(:sessions, &Keyword.put(&1, :store, {adapter, db})) |> Server.init()
+      raw
+      |> Keyword.update!(:sessions, &Keyword.put(&1, :store, {adapter, db}))
+      |> ConfigurableServer.init()
     end
 
     first = mount.()
@@ -167,7 +169,7 @@ defmodule McpHouse.ServerHandshakeTest do
   end
 
   test "a mount can enable both handshake revisions without session storage", %{raw: raw} do
-    opts = Server.init(Keyword.delete(raw, :sessions))
+    opts = ConfigurableServer.init(Keyword.delete(raw, :sessions))
 
     for rev <- [@newer, @older] do
       conn = req(opts, init_body(rev))
@@ -179,7 +181,7 @@ defmodule McpHouse.ServerHandshakeTest do
   end
 
   test "the default mount declines all legacy handshakes", %{raw: raw} do
-    opts = Server.init(Keyword.drop(raw, [:protocol_versions, :sessions]))
+    opts = ConfigurableServer.init(Keyword.drop(raw, [:protocol_versions, :sessions]))
 
     assert raw_request(opts, :get, nil, [{"accept", "text/event-stream"}]).status == 405
 
@@ -189,7 +191,7 @@ defmodule McpHouse.ServerHandshakeTest do
   end
 
   test "March clients can omit the version header and receive text tool output", %{raw: raw} do
-    opts = Server.init(Keyword.put(raw, :protocol_versions, ["2025-03-26"]))
+    opts = ConfigurableServer.init(Keyword.put(raw, :protocol_versions, ["2025-03-26"]))
     id = open(opts, "2025-03-26")
     call = rpc("tools/call", %{"name" => "echo"})
     result = result(req(opts, call, nil, id))
@@ -223,7 +225,7 @@ defmodule McpHouse.ServerHandshakeTest do
   test "the HTTP+SSE message endpoint validates the stream identifier before dispatch", %{
     raw: raw
   } do
-    opts = Server.init(Keyword.put(raw, :protocol_versions, ["2024-11-05"]))
+    opts = ConfigurableServer.init(Keyword.put(raw, :protocol_versions, ["2024-11-05"]))
 
     for {suffix, status} <- [
           {"", 400},
@@ -233,7 +235,7 @@ defmodule McpHouse.ServerHandshakeTest do
       conn =
         Plug.Test.conn(:post, "/mcp/messages" <> suffix, Jason.encode!(rpc("ping")))
         |> put_req_header("content-type", "application/json")
-        |> Server.call(opts)
+        |> ConfigurableServer.call(opts)
 
       assert conn.status == status
     end
@@ -246,7 +248,7 @@ defmodule McpHouse.ServerHandshakeTest do
       raw
       |> Keyword.delete(:sessions)
       |> Keyword.put(:protocol_versions, ["2026-07-28"])
-      |> Server.init()
+      |> ConfigurableServer.init()
 
     for rev <- [@newer, @older] do
       assert req(opts, init_body(rev)).status == 400
@@ -254,7 +256,7 @@ defmodule McpHouse.ServerHandshakeTest do
   end
 
   test "handshake without storage issues no session ID and supports ordinary tools", %{raw: raw} do
-    opts = Server.init(Keyword.delete(raw, :sessions))
+    opts = ConfigurableServer.init(Keyword.delete(raw, :sessions))
     conn = req(opts, init_body(@older))
     assert conn.status == 200
     assert get_resp_header(conn, "mcp-session-id") == []
@@ -264,7 +266,7 @@ defmodule McpHouse.ServerHandshakeTest do
 
   test "admitted work can finish after close or idle expiry", %{raw: raw, clock: clock} do
     owner = self()
-    [tool] = raw[:tools]
+    [tool] = raw[:fixture_tools]
 
     tool = %{
       tool
@@ -279,7 +281,7 @@ defmodule McpHouse.ServerHandshakeTest do
         end
     }
 
-    opts = Server.init(Keyword.put(raw, :tools, [tool]))
+    opts = ConfigurableServer.init(Keyword.put(raw, :fixture_tools, [tool]))
 
     for action <- [:expire, :close] do
       id = open(opts)
@@ -305,7 +307,9 @@ defmodule McpHouse.ServerHandshakeTest do
 
   test "a suspended local Memory store bounds the request directly", %{raw: raw, store: store} do
     opts =
-      raw |> Keyword.update!(:sessions, &Keyword.put(&1, :store_timeout, 30)) |> Server.init()
+      raw
+      |> Keyword.update!(:sessions, &Keyword.put(&1, :store_timeout, 30))
+      |> ConfigurableServer.init()
 
     :sys.suspend(store)
 
@@ -333,7 +337,7 @@ defmodule McpHouse.ServerHandshakeTest do
         :sessions,
         &Keyword.merge(&1, store: {__MODULE__, owner}, store_timeout: 100)
       )
-      |> Server.init()
+      |> ConfigurableServer.init()
 
     {us, conn} = :timer.tc(fn -> req(opts, rpc("ping"), @newer, "session") end)
     assert conn.status == 503
@@ -354,7 +358,7 @@ defmodule McpHouse.ServerHandshakeTest do
     broken =
       Keyword.update!(raw, :sessions, &Keyword.put(&1, :principal, fn _ -> raise "private" end))
 
-    response = req(Server.init(broken), init_body(@newer))
+    response = req(ConfigurableServer.init(broken), init_body(@newer))
     assert response.status == 503
     assert response.resp_body == ""
     assert get_resp_header(response, "mcp-session-id") == []
@@ -364,7 +368,7 @@ defmodule McpHouse.ServerHandshakeTest do
     do: send(owner, {:session, measurements, metadata})
 
   test "rejects cross-profile metadata and duplicate headers before session mutation", %{raw: raw} do
-    opts = Server.init(Keyword.put(raw, :protocol_versions, ["2026-07-28", @newer]))
+    opts = ConfigurableServer.init(Keyword.put(raw, :protocol_versions, ["2026-07-28", @newer]))
     id = open(opts)
     headers = [{"mcp-session-id", id}, {"mcp-protocol-version", @newer}]
     method = {"mcp-method", "ping"}
@@ -396,7 +400,7 @@ defmodule McpHouse.ServerHandshakeTest do
   defp raw_request(opts, verb, body, headers) do
     conn = Plug.Test.conn(verb, "/mcp", Jason.encode!(body)) |> assign(:actor, "alice")
 
-    Server.call(
+    ConfigurableServer.call(
       %{
         conn
         | req_headers: [
@@ -434,7 +438,7 @@ defmodule McpHouse.ServerHandshakeTest do
         raw
         |> Keyword.delete(:sessions)
         |> Keyword.put(:protocol_versions, versions)
-        |> Server.init()
+        |> ConfigurableServer.init()
 
       body =
         rpc("server/discover", %{

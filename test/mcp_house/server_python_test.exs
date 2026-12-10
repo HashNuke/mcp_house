@@ -11,7 +11,7 @@ defmodule McpHouse.ServerPythonTest do
     forward("/mcp", to: McpHouse.Test.ModuleEcho)
 
     forward("/session",
-      to: McpHouse.Server,
+      to: McpHouse.Test.ConfigurableServer,
       init_opts: [
         name: "session server",
         version: "1",
@@ -21,7 +21,7 @@ defmodule McpHouse.ServerPythonTest do
           principal: &__MODULE__.principal/1,
           store: {McpHouse.Server.SessionStore.Memory, __MODULE__.Sessions}
         ],
-        tools: [
+        fixture_tools: [
           %{
             name: "echo",
             description: "Echo",
@@ -74,7 +74,7 @@ defmodule McpHouse.ServerPythonTest do
         name: "legacy",
         version: "1",
         protocol_versions: [revision],
-        tools: [
+        fixture_tools: [
           %{
             name: "echo",
             description: "Echo",
@@ -115,7 +115,8 @@ defmodule McpHouse.ServerPythonTest do
         end
 
       pid =
-        start_supervised!({Bandit, plug: {McpHouse.Server, opts}, ip: {127, 0, 0, 1}, port: 0},
+        start_supervised!(
+          {Bandit, plug: {McpHouse.Test.ConfigurableServer, opts}, ip: {127, 0, 0, 1}, port: 0},
           id: :legacy
         )
 

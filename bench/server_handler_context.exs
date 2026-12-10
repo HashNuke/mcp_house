@@ -5,6 +5,26 @@
 # does) and a process-dictionary entry (as OpenTelemetry does) before the
 # MCP Plug runs.
 defmodule McpHouse.ServerHandlerContextProbe do
+  use McpHouse.Server
+
+  @impl McpHouse.Server
+  def tools(_opts),
+    do: [
+      %{
+        name: "context",
+        description: "Report caller context",
+        input_schema: %{"type" => "object"},
+        handler: fn _args, conn ->
+          {:ok,
+           %{
+             "same" => self() == conn.assigns.plug_pid,
+             "request_id" => inspect(Logger.metadata()[:request_id]),
+             "otel" => inspect(Process.get(:otel_ctx))
+           }}
+        end
+      }
+    ]
+
   require Logger
 
   @modern "2026-07-28"
@@ -26,21 +46,7 @@ defmodule McpHouse.ServerHandlerContextProbe do
   end
 
   defp call(extra) do
-    tool = %{
-      name: "context",
-      description: "Report caller context",
-      input_schema: %{"type" => "object"},
-      handler: fn _args, conn ->
-        {:ok,
-         %{
-           "same" => self() == conn.assigns.plug_pid,
-           "request_id" => inspect(Logger.metadata()[:request_id]),
-           "otel" => inspect(Process.get(:otel_ctx))
-         }}
-      end
-    }
-
-    config = McpHouse.Server.init([name: "probe", version: "1", tools: [tool]] ++ extra)
+    config = __MODULE__.init([name: "probe", version: "1"] ++ extra)
     Logger.metadata(request_id: "req-123")
     Process.put(:otel_ctx, %{trace_id: "abc"})
 
@@ -67,7 +73,7 @@ defmodule McpHouse.ServerHandlerContextProbe do
       |> Plug.Conn.put_req_header("mcp-protocol-version", @modern)
       |> Plug.Conn.put_req_header("mcp-method", "tools/call")
       |> Plug.Conn.put_req_header("mcp-name", "context")
-      |> McpHouse.Server.call(config)
+      |> __MODULE__.call(config)
 
     Jason.decode!(conn.resp_body)["result"]["structuredContent"]
   end

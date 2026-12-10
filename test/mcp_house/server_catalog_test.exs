@@ -2,7 +2,7 @@ defmodule McpHouse.ServerCatalogTest do
   use ExUnit.Case, async: true
 
   import Plug.Conn
-  alias McpHouse.Server
+  use McpHouse.Server
   alias McpHouse.Server.Catalog
 
   defp resource(name, handler) do
@@ -33,7 +33,7 @@ defmodule McpHouse.ServerCatalogTest do
       prompt_visible?: fn _, conn -> conn.assigns.user == "admin" end
     ]
 
-    Server.init(Keyword.merge(opts, extra))
+    __MODULE__.init(Keyword.merge(opts, extra))
   end
 
   defp request(opts, method, params, user \\ "guest") do
@@ -61,7 +61,7 @@ defmodule McpHouse.ServerCatalogTest do
       |> put_req_header("mcp-method", method)
 
     conn = if name, do: put_req_header(conn, "mcp-name", name), else: conn
-    Server.call(conn, opts).resp_body |> Jason.decode!()
+    __MODULE__.call(conn, opts).resp_body |> Jason.decode!()
   end
 
   test "advertises only the configured catalog capabilities" do

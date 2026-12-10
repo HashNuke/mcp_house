@@ -18,19 +18,13 @@ defmodule McpHouse.Client do
   test environment. To talk to a running MCP server, pass its endpoint to
   `connect/2`.
 
-      iex> echo = %{
-      ...>   name: "echo",
-      ...>   description: "Return the supplied text",
-      ...>   input_schema: %{
-      ...>     "type" => "object",
-      ...>     "required" => ["text"],
-      ...>     "properties" => %{"text" => %{"type" => "string"}}
-      ...>   },
-      ...>   handler: fn %{"text" => text}, _conn -> {:ok, text} end
-      ...> }
-      iex> opts = McpHouse.Server.init(name: "Example", version: "1.0", tools: [echo])
-      iex> plug = fn conn, _opts -> McpHouse.Server.call(conn, opts) end
-      iex> {:ok, listener} = Bandit.start_link(plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+      iex> defmodule ClientExampleServer do
+      ...>   use McpHouse.Server, name: "Example", version: "1"
+      ...>   @impl McpHouse.Server
+      ...>   def tools(_opts), do: [tool("echo", description: "Echo", params: [text: string(required: true)], handler: &__MODULE__.echo/2)]
+      ...>   def echo(%{"text" => text}, _conn), do: {:ok, text}
+      ...> end
+      iex> {:ok, listener} = Bandit.start_link(plug: ClientExampleServer, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
       iex> {:ok, {_, port}} = ThousandIsland.listener_info(listener)
       iex> try do
       ...>   {:ok, client} = McpHouse.Client.connect("http://127.0.0.1:\#{port}/mcp")

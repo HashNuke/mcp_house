@@ -79,14 +79,20 @@ Here the host’s lock serializes refresh per grant across the read, exchange, a
 
 ## Protect an MCP server you host
 
-Route `/mcp` and `/.well-known/oauth-protected-resource/mcp` through a dedicated Plug pipeline. Place this Plug before the MCP server.
+Route `/mcp` and `/.well-known/oauth-protected-resource/mcp` through a dedicated Plug pipeline. Run the authorization Plug before your module server. For example, a compiled pipeline can mount both Plugs in this order:
 
 ```elixir
-plug McpHouse.Server.Authorization,
-  resource: "https://mcp.example/mcp",
-  authorization_servers: ["https://auth.example"],
-  scopes_supported: ["tools:read", "tools:write"],
-  verify: &MyApp.Identity.verify_mcp_token/2
+defmodule MyApp.AuthorizedMCP do
+  use Plug.Builder
+
+  plug McpHouse.Server.Authorization,
+    resource: "https://mcp.example/mcp",
+    authorization_servers: ["https://auth.example"],
+    scopes_supported: ["tools:read", "tools:write"],
+    verify: &MyApp.Identity.verify_mcp_token/2
+
+  plug MyApp.MCP
+end
 ```
 
 Your verifier receives the bearer token and the current `Plug.Conn`. Validate the token against your trusted issuer, resource audience, expiry, and operation permissions. Its return value controls the request.

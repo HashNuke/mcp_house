@@ -1,6 +1,18 @@
 # Run in a dedicated VM: MIX_ENV=test mix run bench/server.exs
 defmodule McpHouse.ServerBenchmark do
-  alias McpHouse.Server
+  use McpHouse.Server
+
+  @impl McpHouse.Server
+  def tools(_opts),
+    do: [
+      %{
+        name: "echo",
+        description: "Echo",
+        input_schema: %{"type" => "object", "properties" => %{"text" => %{"type" => "string"}}},
+        handler: fn %{"text" => text}, _ -> {:ok, text} end
+      }
+    ]
+
   alias McpHouse.Server.SessionStore.Memory
   @modern "2026-07-28"
   @legacy "2025-11-25"
@@ -15,15 +27,7 @@ defmodule McpHouse.ServerBenchmark do
     base = [
       name: "bench",
       version: "1",
-      protocol_versions: [@modern, @legacy],
-      tools: [
-        %{
-          name: "echo",
-          description: "Echo",
-          input_schema: %{"type" => "object", "properties" => %{"text" => %{"type" => "string"}}},
-          handler: fn %{"text" => text}, _ -> {:ok, text} end
-        }
-      ]
+      protocol_versions: [@modern, @legacy]
     ]
 
     lanes = [
@@ -47,7 +51,7 @@ defmodule McpHouse.ServerBenchmark do
     with_file_logger(fn ->
       Enum.each(lanes, fn {name, rev, sid, opts, concurrency, level} ->
         Logger.configure(level: level)
-        config = Server.init(Keyword.merge(base, opts))
+        config = __MODULE__.init(Keyword.merge(base, opts))
         batch(config, rev, sid, concurrency, @warmup)
         start = System.monotonic_time(:microsecond)
         samples = batch(config, rev, sid, concurrency, @samples)
@@ -116,7 +120,7 @@ defmodule McpHouse.ServerBenchmark do
 
   defp sample(config, conn) do
     start = System.monotonic_time(:nanosecond)
-    response = Server.call(conn, config)
+    response = __MODULE__.call(conn, config)
     latency = System.monotonic_time(:nanosecond) - start
     # Validation and draining the Plug.Test adapter's mailbox are outside the latency sample.
     %{"result" => %{"content" => [%{"text" => "bench"}]}} = Jason.decode!(response.resp_body)

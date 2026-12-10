@@ -5,6 +5,19 @@
 # The baselines send the same wire messages through Mint directly: once over a
 # single keep-alive connection and once over a fresh connection per call.
 defmodule McpHouse.ClientConnectionsBenchmark do
+  use McpHouse.Server
+
+  @impl McpHouse.Server
+  def tools(_opts),
+    do: [
+      %{
+        name: "echo",
+        description: "Echo",
+        input_schema: %{"type" => "object"},
+        handler: fn args, _conn -> {:ok, args} end
+      }
+    ]
+
   alias McpHouse.Client
 
   @modern "2026-07-28"
@@ -46,18 +59,11 @@ defmodule McpHouse.ClientConnectionsBenchmark do
   end
 
   defp start_server(scheme) do
-    tool = %{
-      name: "echo",
-      description: "Echo",
-      input_schema: %{"type" => "object"},
-      handler: fn args, _conn -> {:ok, args} end
-    }
-
-    config = McpHouse.Server.init(name: "bench", version: "1", tools: [tool])
+    config = __MODULE__.init(name: "bench", version: "1")
 
     plug = fn conn, _ ->
       Agent.update(__MODULE__.Peers, &MapSet.put(&1, Plug.Conn.get_peer_data(conn).port))
-      McpHouse.Server.call(conn, config)
+      __MODULE__.call(conn, config)
     end
 
     base = [plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false]

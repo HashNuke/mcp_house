@@ -2,6 +2,7 @@ defmodule McpHouse.ServerCatalogPythonTest do
   use ExUnit.Case, async: true
 
   defmodule Library do
+    use McpHouse.Server
     import McpHouse.Server.Definitions
 
     def options do
@@ -43,19 +44,20 @@ defmodule McpHouse.ServerCatalogPythonTest do
       ]
     end
 
-    def tools do
+    @impl McpHouse.Server
+    def tools(_opts) do
       for name <- ["add", "flux"] do
         %{
           name: name,
           description: name,
           input_schema: %{"type" => "object"},
-          handler: &__MODULE__.call/2
+          handler: &__MODULE__.invoke/2
         }
       end
     end
 
-    def call(%{"a" => a, "b" => b}, _), do: {:ok, Integer.to_string(a + b)}
-    def call(%{}, _), do: {:error, "the flux capacitor is offline"}
+    def invoke(%{"a" => a, "b" => b}, _), do: {:ok, Integer.to_string(a + b)}
+    def invoke(%{}, _), do: {:error, "the flux capacitor is offline"}
 
     def media(_, _) do
       {:ok,
@@ -87,8 +89,8 @@ defmodule McpHouse.ServerCatalogPythonTest do
     plug(:dispatch)
 
     forward("/",
-      to: McpHouse.Server,
-      init_opts: [protocol_versions: ["2025-11-25"], tools: Library.tools()] ++ Library.options()
+      to: Library,
+      init_opts: [protocol_versions: ["2025-11-25"]] ++ Library.options()
     )
   end
 
@@ -106,7 +108,7 @@ defmodule McpHouse.ServerCatalogPythonTest do
 
     scope "/" do
       pipe_through(:parsed_body)
-      forward("/library", McpHouse.Server, Library.options())
+      forward("/library", Library, Library.options())
     end
   end
 
@@ -128,7 +130,7 @@ defmodule McpHouse.ServerCatalogPythonTest do
       opts = Keyword.put(Library.options(), :protocol_versions, [revision])
 
       pid =
-        start_supervised!({Bandit, plug: {McpHouse.Server, opts}, ip: {127, 0, 0, 1}, port: 0})
+        start_supervised!({Bandit, plug: {Library, opts}, ip: {127, 0, 0, 1}, port: 0})
 
       {:ok, {_, port}} = ThousandIsland.listener_info(pid)
 

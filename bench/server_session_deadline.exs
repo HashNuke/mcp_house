@@ -4,6 +4,19 @@
 # is slow, compared with the mount's :handler_timeout. A store that stalls
 # (for example a remote store during failover) is simulated with a sleep.
 defmodule McpHouse.ServerSessionDeadlineProbe do
+  use McpHouse.Server
+
+  @impl McpHouse.Server
+  def tools(_opts),
+    do: [
+      %{
+        name: "echo",
+        description: "Echo",
+        input_schema: %{"type" => "object"},
+        handler: fn args, _conn -> {:ok, args} end
+      }
+    ]
+
   @revision "2025-11-25"
   @handler_timeout 100
 
@@ -46,18 +59,10 @@ defmodule McpHouse.ServerSessionDeadlineProbe do
   end
 
   defp call(delay) do
-    tool = %{
-      name: "echo",
-      description: "Echo",
-      input_schema: %{"type" => "object"},
-      handler: fn args, _conn -> {:ok, args} end
-    }
-
     config =
-      McpHouse.Server.init(
+      __MODULE__.init(
         name: "probe",
         version: "1",
-        tools: [tool],
         protocol_versions: [@revision],
         handler_timeout: @handler_timeout,
         sessions: [
@@ -81,7 +86,7 @@ defmodule McpHouse.ServerSessionDeadlineProbe do
     |> Plug.Conn.put_req_header("accept", "application/json, text/event-stream")
     |> Plug.Conn.put_req_header("mcp-protocol-version", @revision)
     |> Plug.Conn.put_req_header("mcp-session-id", "sid")
-    |> McpHouse.Server.call(config)
+    |> __MODULE__.call(config)
   end
 end
 

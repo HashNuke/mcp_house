@@ -1,28 +1,33 @@
 defmodule McpHouse.Bench.LegacyPeer do
-  alias McpHouse.{Client, Server}
+  use McpHouse.Server
+
+  @impl McpHouse.Server
+  def tools(_opts),
+    do: [
+      %{
+        name: "large",
+        description: "large",
+        input_schema: %{"type" => "object"},
+        handler: fn _, _ -> {:ok, :binary.copy("a", 1_048_576)} end
+      }
+    ]
+
+  alias McpHouse.Client
   alias McpHouse.Server.SessionStore.Memory
 
   def open do
     {:ok, store} = Memory.start_link([])
     sessions = [namespace: "bench", principal: fn _ -> "owner" end, store: {Memory, store}]
 
-    tool = %{
-      name: "large",
-      description: "large",
-      input_schema: %{"type" => "object"},
-      handler: fn _, _ -> {:ok, :binary.copy("a", 1_048_576)} end
-    }
-
     {:ok, listener} =
       Bandit.start_link(
         plug:
-          {Server,
+          {__MODULE__,
            [
              name: "bench",
              version: "1",
              protocol_versions: ["2024-11-05"],
-             sessions: sessions,
-             tools: [tool]
+             sessions: sessions
            ]},
         port: 0,
         ip: {127, 0, 0, 1},

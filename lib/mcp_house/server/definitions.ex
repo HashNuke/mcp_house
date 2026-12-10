@@ -1,7 +1,7 @@
 defmodule McpHouse.Server.Definitions do
   @moduledoc """
-  Optional shorthand for the definition maps accepted by `McpHouse.Server.init/1`.
-  Import these macros in a router or the module that builds its mount options.
+  Optional shorthand for the definition maps for resources, templates, and prompts on a server module.
+  Import these macros in the server module to declare its catalog.
   The mount validates definitions and calls their handlers identically in either form.
   """
 

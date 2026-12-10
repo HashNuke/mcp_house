@@ -1,8 +1,8 @@
 defmodule McpHouse.ServerExecutionTest do
   use ExUnit.Case, async: true
   import Plug.Conn
-  alias McpHouse.Server
   alias McpHouse.Server.Sessions
+  alias McpHouse.Test.ConfigurableServer
   doctest McpHouse.Server.Execution
   @modern "2026-07-28"
   @legacy "2025-11-25"
@@ -19,9 +19,14 @@ defmodule McpHouse.ServerExecutionTest do
         tool_opts
       )
 
-    Server.init(
+    ConfigurableServer.init(
       Keyword.merge(
-        [name: "test", version: "1", tools: [tool], protocol_versions: [@modern, @legacy]],
+        [
+          name: "test",
+          version: "1",
+          fixture_tools: [tool],
+          protocol_versions: [@modern, @legacy]
+        ],
         opts
       )
     )
@@ -54,7 +59,7 @@ defmodule McpHouse.ServerExecutionTest do
         do: conn |> put_req_header("mcp-method", method) |> put_req_header("mcp-name", "wait"),
         else: conn
 
-    Server.call(conn, opts)
+    ConfigurableServer.call(conn, opts)
   end
 
   test "deadline workers inherit logger and explicitly captured context" do
@@ -234,7 +239,7 @@ defmodule McpHouse.ServerExecutionTest do
     owner = self()
 
     handler = fn _, conn ->
-      send(owner, {:worker, self(), Server.remaining_time(conn)})
+      send(owner, {:worker, self(), McpHouse.Server.remaining_time(conn)})
       Process.sleep(350)
       {:ok, "late"}
     end

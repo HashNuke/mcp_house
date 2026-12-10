@@ -1,4 +1,5 @@
 defmodule McpHouse.ServerAuthorizationTest do
+  alias McpHouse.Test.ConfigurableServer
   use ExUnit.Case, async: true
 
   alias McpHouse.Server.Authorization
@@ -10,10 +11,10 @@ defmodule McpHouse.ServerAuthorizationTest do
     @impl true
     def init(_),
       do:
-        McpHouse.Server.init(
+        ConfigurableServer.init(
           name: "protected",
           version: "1",
-          tools: [
+          fixture_tools: [
             %{
               name: "whoami",
               description: "Return the verified principal",
@@ -29,7 +30,7 @@ defmodule McpHouse.ServerAuthorizationTest do
       # Bandit assigns a fresh loopback port to each test listener.
       auth = McpHouse.ServerAuthorizationTest.opts("http://127.0.0.1:#{conn.port}/mcp")
       conn = Authorization.call(conn, auth)
-      if conn.halted, do: conn, else: McpHouse.Server.call(conn, server)
+      if conn.halted, do: conn, else: ConfigurableServer.call(conn, server)
     end
 
     def call(conn, _), do: Plug.Conn.send_resp(conn, 404, "")

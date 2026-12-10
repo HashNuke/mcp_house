@@ -2,17 +2,17 @@ defmodule McpHouse.ServerLoggingTest do
   use ExUnit.Case, async: false
   import ExUnit.CaptureLog
   import Plug.Conn
-  alias McpHouse.Server
   alias McpHouse.Server.SessionStore.Memory
+  alias McpHouse.Test.ConfigurableServer
 
   defp opts(extra) do
-    Server.init(
+    ConfigurableServer.init(
       Keyword.merge(
         [
           name: "private-name",
           version: "1",
           protocol_versions: ["2025-11-25"],
-          tools: [
+          fixture_tools: [
             %{
               name: "private-tool",
               description: "tool",
@@ -39,7 +39,7 @@ defmodule McpHouse.ServerLoggingTest do
     |> put_req_header("content-type", "application/json")
     |> put_req_header("accept", "application/json, text/event-stream")
     |> put_req_header("mcp-protocol-version", "2025-11-25")
-    |> Server.call(options)
+    |> ConfigurableServer.call(options)
   end
 
   test "default mount stays silent at debug and opt-in respects the host level" do
@@ -142,7 +142,9 @@ defmodule McpHouse.ServerLoggingTest do
     log =
       capture_log([format: "$message\n"], fn ->
         conn = Plug.Test.conn(:get, "/")
-        assert %{status: 405} = Server.call(%{conn | method: "PRIVATE-VERB"}, opts(log: :debug))
+
+        assert %{status: 405} =
+                 ConfigurableServer.call(%{conn | method: "PRIVATE-VERB"}, opts(log: :debug))
       end)
 
     assert log =~ "method=OTHER status=405"

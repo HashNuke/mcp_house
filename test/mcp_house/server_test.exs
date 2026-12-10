@@ -1,7 +1,7 @@
 defmodule McpHouse.ServerTest do
   use ExUnit.Case, async: true
   import Plug.Conn
-  alias McpHouse.Server
+  alias McpHouse.Test.ConfigurableServer
   @revision "2026-07-28"
   @meta %{
     "io.modelcontextprotocol/protocolVersion" => @revision,
@@ -30,10 +30,12 @@ defmodule McpHouse.ServerTest do
     }
 
     opts =
-      Server.init(
+      ConfigurableServer.init(
         name: "demo",
         version: "1",
-        tools: [%{name: "echo", description: "Echo", input_schema: schema, handler: handler}],
+        fixture_tools: [
+          %{name: "echo", description: "Echo", input_schema: schema, handler: handler}
+        ],
         allowed_origins: ["https://console.example"]
       )
 
@@ -60,9 +62,31 @@ defmodule McpHouse.ServerTest do
   end
 
   defp result(conn, opts) do
-    conn = Server.call(conn, opts)
+    conn = ConfigurableServer.call(conn, opts)
     %{"id" => "request-7"} = decoded = Jason.decode!(conn.resp_body)
     {conn.status, decoded}
+  end
+
+  test "a module that returns an empty catalog advertises tools" do
+    opts = ConfigurableServer.init(name: "empty", version: "1")
+    discovery = ConfigurableServer.call(request("server/discover", %{}), opts)
+    assert Jason.decode!(discovery.resp_body)["result"]["capabilities"] == %{"tools" => %{}}
+    listing = ConfigurableServer.call(request("tools/list", %{}), opts)
+    assert Jason.decode!(listing.resp_body)["result"]["tools"] == []
+  end
+
+  test "module initialization rejects duplicate tool names" do
+    [echo | _] = McpHouse.Test.ModuleEcho.tools([])
+
+    assert_raise ArgumentError, "duplicate MCP tool name", fn ->
+      ConfigurableServer.init(name: "duplicate", version: "1", fixture_tools: [echo, echo])
+    end
+  end
+
+  test "only an application server module exports the Plug entry points" do
+    Code.ensure_loaded!(McpHouse.Server)
+    refute function_exported?(McpHouse.Server, :init, 1)
+    refute function_exported?(McpHouse.Server, :call, 2)
   end
 
   test "a server module builds its catalog at init and dispatches validated requests" do
@@ -162,17 +186,22 @@ defmodule McpHouse.ServerTest do
           {"accept", "text/event-stream", 406},
           {"accept", "application/json;q=0, */*;q=1", 406}
         ] do
-      assert %{status: ^status} = call("hi") |> put_req_header(header, value) |> Server.call(opts)
+      assert %{status: ^status} =
+               call("hi") |> put_req_header(header, value) |> ConfigurableServer.call(opts)
     end
 
     refute_received {:called, _, _}
   end
 
   test "requires an Accept header and a well formed notification", %{opts: opts} do
-    assert %{status: 406} = call("hi") |> delete_req_header("accept") |> Server.call(opts)
+    assert %{status: 406} =
+             call("hi") |> delete_req_header("accept") |> ConfigurableServer.call(opts)
+
     body = ~s({"jsonrpc":"2.0","method":"notifications/cancelled","params":[]})
     conn = Plug.Test.conn(:post, "/mcp", body)
-    assert %{status: 400} = Server.call(%{conn | req_headers: call("hi").req_headers}, opts)
+
+    assert %{status: 400} =
+             ConfigurableServer.call(%{conn | req_headers: call("hi").req_headers}, opts)
   end
 
   test "compares decoded header values and integer arguments without loss of precision" do
@@ -182,10 +211,10 @@ defmodule McpHouse.ServerTest do
     }
 
     opts =
-      Server.init(
+      ConfigurableServer.init(
         name: "demo",
         version: "1",
-        tools: [
+        fixture_tools: [
           %{
             name: "count",
             description: "Count",
@@ -211,10 +240,10 @@ defmodule McpHouse.ServerTest do
   end
 
   test "halts the host pipeline and contains non-text handler returns", %{opts: opts} do
-    assert %{halted: true, status: 200} = Server.call(call("hi"), opts)
+    assert %{halted: true, status: 200} = ConfigurableServer.call(call("hi"), opts)
 
     assert %{halted: true, status: 403} =
-             Server.call(put_req_header(call("hi"), "origin", "null"), opts)
+             ConfigurableServer.call(put_req_header(call("hi"), "origin", "null"), opts)
 
     assert {500, %{"error" => %{"code" => -32_603}}} = result(call("bytes"), opts)
   end
@@ -222,7 +251,7 @@ defmodule McpHouse.ServerTest do
   test "error replies retain the adapter state after consuming the body", %{opts: opts} do
     for raw <- ["bad json", "{}"] do
       conn = Plug.Test.conn(:post, "/mcp", raw)
-      response = Server.call(%{conn | req_headers: call("hi").req_headers}, opts)
+      response = ConfigurableServer.call(%{conn | req_headers: call("hi").req_headers}, opts)
       assert response.status == 400
       assert {:ok, "", _} = read_body(response)
     end
@@ -260,10 +289,10 @@ defmodule McpHouse.ServerTest do
     }
 
     opts =
-      Server.init(
+      ConfigurableServer.init(
         name: "demo",
         version: "1",
-        tools: [Map.put(base, :name, "public"), Map.put(base, :name, "admin")],
+        fixture_tools: [Map.put(base, :name, "public"), Map.put(base, :name, "admin")],
         tool_visible?: fn name, conn -> name == "public" or conn.assigns.actor == "admin" end
       )
 
@@ -309,7 +338,10 @@ defmodule McpHouse.ServerTest do
       {_, state} = conn.adapter
 
       response =
-        Server.call(%{conn | req_headers: headers, adapter: {OvershootingAdapter, state}}, opts)
+        ConfigurableServer.call(
+          %{conn | req_headers: headers, adapter: {OvershootingAdapter, state}},
+          opts
+        )
 
       assert response.status == expected
     end

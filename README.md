@@ -90,9 +90,10 @@ require external function captures such as `&__MODULE__.echo/2`.
 mount options, so two mounts can use different configuration. Use
 `McpHouse.Server.Tools` for scalar and array fields, or pass a complete JSON
 object schema with `:input_schema`. An existing generated catalog can return its
-definition maps directly. Existing `McpHouse.Server` mounts that pass `:tools`
-continue to work. To migrate one, move that list into the module’s `tools/1`
-and keep other configuration on the module or mount.
+definition maps directly from `tools/1`. On upgrading to 0.6.0, define your
+own server module, move the catalog into its `tools/1` callback, and point
+the router at that module. Configure authentication and request-time tool
+visibility on the mount or module.
 
 - **Access control.** Authenticate in the host pipeline before forwarding. Use `:tool_visible?` with the tool name and connection to filter both listings and direct calls. Check resource-specific permissions in the handler.
 - **Tool results.** Return `{:ok, value}` or `{:error, user_facing_value}` with UTF-8 text or a JSON object. Clients receive objects as both `structuredContent` and JSON text. Add hints such as `"readOnlyHint"` in the tool’s `:annotations` map.
@@ -127,27 +128,25 @@ again to open a new session.
 
 ## Serve a resource and a prompt
 
-Pass the catalog alongside the other options on the same Phoenix or Plug mount.
-The resource handler receives the concrete URI and authenticated connection.
-The prompt handler receives string-keyed arguments and the connection.
+A server module can expose resources and prompts on the same mount. Omit
+`tools/1` for a server that only serves resources and prompts. Resource
+handlers receive the concrete URI and the authenticated connection. Prompt
+handlers receive string-keyed arguments and the connection.
 
 ```elixir
 defmodule MyApp.Library do
   import McpHouse.Server.Definitions
 
-  def options do
-    [
-      name: "Library",
-      version: "1",
-      resources: [resource("memo://welcome", name: "welcome", handler: &__MODULE__.read/2)],
-      prompts: [
-        prompt("greet",
-          arguments: [%{name: "name", required: true}],
-          handler: &__MODULE__.greet/2
-        )
-      ]
+  use McpHouse.Server,
+    name: "Library",
+    version: "1",
+    resources: [resource("memo://welcome", name: "welcome", handler: &__MODULE__.read/2)],
+    prompts: [
+      prompt("greet",
+        arguments: [%{name: "name", required: true}],
+        handler: &__MODULE__.greet/2
+      )
     ]
-  end
 
   def read("memo://welcome", _conn), do: {:ok, {:text, "Welcome to the library."}}
 

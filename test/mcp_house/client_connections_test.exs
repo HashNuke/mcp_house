@@ -1,18 +1,19 @@
 defmodule McpHouse.ClientConnectionsTest do
   use ExUnit.Case, async: false
-  alias McpHouse.{Client, Server}
+  alias McpHouse.Client
   alias McpHouse.Client.Deadline
   alias McpHouse.Client.HTTP.Pool
   alias McpHouse.Server.SessionStore.Memory
+  alias McpHouse.Test.ConfigurableServer
   @keepalive 250
 
   defp peer(options, hook) do
     config =
-      Server.init(
+      ConfigurableServer.init(
         [
           name: "test",
           version: "1",
-          tools: [
+          fixture_tools: [
             %{
               name: "echo",
               description: "echo",
@@ -23,7 +24,7 @@ defmodule McpHouse.ClientConnectionsTest do
         ] ++ options
       )
 
-    plug = fn conn, _ -> conn |> hook.() |> Server.call(config) end
+    plug = fn conn, _ -> conn |> hook.() |> ConfigurableServer.call(config) end
 
     listener =
       start_supervised!({Bandit, plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
@@ -415,11 +416,11 @@ defmodule McpHouse.ClientConnectionsTest do
 
   test "the legacy keepalive defaults to five seconds and requires positive milliseconds" do
     opts = [name: "test", version: "1"]
-    assert Server.init(opts).legacy_sse_keepalive == 5000
+    assert ConfigurableServer.init(opts).legacy_sse_keepalive == 5000
 
     for invalid <- [0, -1, :infinity, 1.5, 4_294_967_296] do
       assert_raise ArgumentError, ~r/legacy_sse_keepalive/, fn ->
-        Server.init([legacy_sse_keepalive: invalid] ++ opts)
+        ConfigurableServer.init([legacy_sse_keepalive: invalid] ++ opts)
       end
     end
   end

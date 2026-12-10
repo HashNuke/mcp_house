@@ -4,13 +4,15 @@
 
 ### Added
 
-- Mount an application module with `use McpHouse.Server` and define its catalog in `tools/1`. Typed field helpers generate JSON Schema alongside support for complete schema maps.
+- Describe tool parameters with typed field helpers or supply a complete JSON Schema to `tool/2`.
 
 - Streamable HTTP clients can reject ordinary credentials before DNS with `request_headers_phase: :before_dns` and check admission for each wire attempt, including retirement, before DNS or dialing with `:prepare_request`. The final cleanup header provider can still claim its grant immediately before the write.
 
 - Mounts can pass process-local context to handler and session-store workers with `:handler_context`. Workers inherit the request's Logger metadata.
 
 ### Changed
+
+- Breaking change: define each server with `use McpHouse.Server` and mount the application module. Return tool definitions from its `tools/1` callback. Resource-only and prompt-only servers may omit this callback.
 
 - Session store calls now have a 5,000 ms deadline. Configure `:store_timeout` under `:sessions` to change it or pass `:infinity`. A timeout returns HTTP 503. Adapters can implement `open/7`, `admit/7` and `close/6` to honor a finite timeout directly when no context hooks are configured.
 - Completed asynchronous operations retain uncollected results for 60 seconds. Set `:result_ttl` when starting a tool call, listener or subscription to change retention. Invalid durations return `{:error, :invalid_stream_options}` for listeners and subscriptions and return `{:error, :invalid_result_ttl}` through `await/2` for tool calls, before any request is sent.
