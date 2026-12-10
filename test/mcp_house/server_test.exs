@@ -1,7 +1,7 @@
 defmodule McpHouse.ServerTest do
   use ExUnit.Case, async: true
   import Plug.Conn
-  alias McpHouse.Test.ConfigurableServer
+  alias McpHouse.Test.{ConfigurableServer, ModuleEcho}
   @revision "2026-07-28"
   @meta %{
     "io.modelcontextprotocol/protocolVersion" => @revision,
@@ -76,7 +76,7 @@ defmodule McpHouse.ServerTest do
   end
 
   test "module initialization rejects duplicate tool names" do
-    [echo | _] = McpHouse.Test.ModuleEcho.tools([])
+    [echo | _] = ModuleEcho.tools([])
 
     assert_raise ArgumentError, "duplicate MCP tool name", fn ->
       ConfigurableServer.init(name: "duplicate", version: "1", fixture_tools: [echo, echo])
@@ -90,7 +90,6 @@ defmodule McpHouse.ServerTest do
   end
 
   test "a server module builds its catalog at init and dispatches validated requests" do
-    alias McpHouse.Test.ModuleEcho
     opts = ModuleEcho.init(observer: self(), name: "Override")
     assert_received {:catalog, "Override"}
     list = ModuleEcho.call(request("tools/list", %{}), opts)
