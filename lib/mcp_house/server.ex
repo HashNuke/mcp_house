@@ -7,8 +7,9 @@ defmodule McpHouse.Server do
   bind handshake sessions to authenticated principals through a
   `McpHouse.Server.SessionStore` implementation.
 
-  Forward the MCP path to this module with the mount options described in
-  `init/1`. The host supplies the HTTP listener and authenticates requests
+  Define a host module with `use McpHouse.Server, name: "MyApp", version: "1"`,
+  implement `c:tools/1`, then forward the MCP path to that module.
+  Direct mounts can also pass a catalog to `init/1`. The host supplies the HTTP listener and authenticates requests
   before forwarding them. Handlers receive the connection and can use its
   authentication assigns for authorization.
 
@@ -56,6 +57,43 @@ defmodule McpHouse.Server do
 
   @revision "2026-07-28"
   @info "io.modelcontextprotocol/serverInfo"
+
+  @doc """
+  Builds the ordered tool catalog once for each Plug initialization.
+  Receives module defaults merged with mount options, with mount options taking precedence.
+  Return definition maps or use the functions in `McpHouse.Server.Tools`.
+  A mount option replaces the entire value at its key. Supply resources and prompts as
+  module or mount options. Compile-time Plug pipelines require external captures
+  such as `&__MODULE__.echo/2` and evaluate configuration when the router compiles.
+  Request-specific authorization belongs in `:tool_visible?` and the handler.
+  """
+  @callback tools(keyword()) :: [map()]
+
+  @doc """
+  Implements Plug for a host module that defines `c:tools/1`. Module options are
+  defaults for `init/1`. Use the callback for the catalog and pass other mount
+  settings as usual. The host owns the HTTP listener.
+  """
+  defmacro __using__(defaults) do
+    quote do
+      @behaviour Plug
+      @behaviour McpHouse.Server
+      import McpHouse.Server.Tools
+
+      @impl Plug
+      def init(mount_opts) do
+        options = Keyword.merge(unquote(defaults), mount_opts)
+
+        if Keyword.has_key?(options, :tools),
+          do: raise(ArgumentError, "define the module catalog with tools/1")
+
+        McpHouse.Server.init(Keyword.put(options, :tools, __MODULE__.tools(options)))
+      end
+
+      @impl Plug
+      defdelegate call(conn, options), to: McpHouse.Server
+    end
+  end
 
   @doc """
   Compiles the mount’s tools, resources, URI templates, and prompts.

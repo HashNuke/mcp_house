@@ -65,6 +65,30 @@ defmodule McpHouse.ServerTest do
     {conn.status, decoded}
   end
 
+  test "a server module builds its catalog at init and dispatches validated requests" do
+    alias McpHouse.Test.ModuleEcho
+    opts = ModuleEcho.init(observer: self(), name: "Override")
+    assert_received {:catalog, "Override"}
+    list = ModuleEcho.call(request("tools/list", %{}), opts)
+    assert [%{"inputSchema" => schema} | _] = Jason.decode!(list.resp_body)["result"]["tools"]
+
+    assert schema == %{
+             "type" => "object",
+             "properties" => %{"text" => %{"type" => "string"}},
+             "required" => ["text"]
+           }
+
+    for {argument, error?} <- [{"hello", false}, {9, true}] do
+      conn = call(argument) |> assign(:observer, self()) |> ModuleEcho.call(opts)
+      assert Map.get(Jason.decode!(conn.resp_body)["result"], "isError", false) == error?
+    end
+
+    assert_received {:called, "hello", "user"}
+    refute_received {:called, _, _}
+    refute_received {:catalog, _}
+    assert_raise ArgumentError, ~r/tools/, fn -> ModuleEcho.init(tools: []) end
+  end
+
   test "discovery and listing describe the configured server and schema", %{
     opts: opts,
     schema: schema

@@ -28,33 +28,27 @@ The HTTP server enables only `2026-07-28` by default. To accept a legacy revisio
 ```elixir
 def deps do
   [
-    {:mcp_house, "~> 0.5.0"}
+    {:mcp_house, "~> 0.6.0"}
   ]
 end
 ```
 
 ## Serve an MCP tool
 
-Define a tool with an input schema and a handler, then mount it at the path your app chooses.
+Define the catalog and its handlers in a server module. The router mounts that module directly.
 
 ~~~elixir
 defmodule MyApp.MCP do
-  def options do
+  use McpHouse.Server, name: "MyApp", version: "1.0"
+
+  @impl McpHouse.Server
+  def tools(_mount_opts) do
     [
-      name: "MyApp",
-      version: "1.0",
-      tools: [
-        %{
-          name: "echo",
-          description: "Return the supplied text",
-          input_schema: %{
-            "type" => "object",
-            "properties" => %{"text" => %{"type" => "string"}},
-            "required" => ["text"]
-          },
-          handler: &__MODULE__.echo/2
-        }
-      ]
+      tool("echo",
+        description: "Return the supplied text",
+        params: [text: string(required: true)],
+        handler: &__MODULE__.echo/2
+      )
     ]
   end
 
@@ -62,25 +56,43 @@ defmodule MyApp.MCP do
 end
 ~~~
 
-In a plain Plug router, forward with the tool options.
+In Plug.Router, forward directly. Its compiled route holds the prepared catalog.
 
 ~~~elixir
 defmodule MyApp.Router do
   use Plug.Router
   plug :match
   plug :dispatch
-  forward "/mcp", to: McpHouse.Server, init_opts: MyApp.MCP.options()
+  forward "/mcp", to: MyApp.MCP
 end
 ~~~
 
-In a Phoenix router, use the same options in the appropriate API scope.
+Phoenix's `forward "/mcp", MyApp.MCP` initializes its target on every request.
+To prepare the catalog once, mount a compiled Plug pipeline in the authenticated scope:
 
 ~~~elixir
+defmodule MyApp.MCPMount do
+  use Plug.Builder
+  plug MyApp.MCP
+end
+
+# In the Phoenix router
 scope "/" do
   pipe_through :api
-  forward "/mcp", McpHouse.Server, MyApp.MCP.options()
+  forward "/mcp", MyApp.MCPMount
 end
 ~~~
+
+Compile-time mounts evaluate configuration when the router or pipeline compiles and
+require external function captures such as `&__MODULE__.echo/2`.
+
+`tools/1` runs once per Plug initialization. It receives module defaults merged with
+mount options, so two mounts can use different configuration. Use
+`McpHouse.Server.Tools` for scalar and array fields, or pass a complete JSON
+object schema with `:input_schema`. An existing generated catalog can return its
+definition maps directly. Existing `McpHouse.Server` mounts that pass `:tools`
+continue to work. To migrate one, move that list into the module’s `tools/1`
+and keep other configuration on the module or mount.
 
 - **Access control.** Authenticate in the host pipeline before forwarding. Use `:tool_visible?` with the tool name and connection to filter both listings and direct calls. Check resource-specific permissions in the handler.
 - **Tool results.** Return `{:ok, value}` or `{:error, user_facing_value}` with UTF-8 text or a JSON object. Clients receive objects as both `structuredContent` and JSON text. Add hints such as `"readOnlyHint"` in the tool’s `:annotations` map.

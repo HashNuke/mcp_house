@@ -100,6 +100,7 @@ defmodule McpHouse.ServerCatalogPythonTest do
     end
 
     scope "/" do
+      forward("/module", McpHouse.Test.ModuleMount)
       forward("/legacy", Legacy)
     end
 
@@ -107,6 +108,17 @@ defmodule McpHouse.ServerCatalogPythonTest do
       pipe_through(:parsed_body)
       forward("/library", McpHouse.Server, Library.options())
     end
+  end
+
+  test "Phoenix serves the prepared module catalog on successive requests" do
+    Process.put(McpHouse.Test.ModuleEcho, self())
+
+    for _ <- 1..2 do
+      conn = Plug.Test.conn(:get, "/module") |> Router.call(Router.init([]))
+      assert conn.status == 405
+    end
+
+    refute_received {:catalog, _}
   end
 
   for revision <- ~w(2024-11-05 2025-03-26 2025-06-18 2025-11-25 2026-07-28) do

@@ -8,34 +8,7 @@ defmodule McpHouse.ServerPythonTest do
     plug(:match)
     plug(:dispatch)
 
-    forward("/mcp",
-      to: McpHouse.Server,
-      init_opts: [
-        name: "reference echo",
-        version: "1",
-        tools: [
-          %{
-            name: "echo",
-            description: "Return the supplied text",
-            input_schema: %{
-              "type" => "object",
-              "properties" => %{"text" => %{"type" => "string"}},
-              "required" => ["text"]
-            },
-            handler: &__MODULE__.echo/2
-          },
-          %{
-            name: "search",
-            description: "Search the supplied region",
-            input_schema: %{
-              "type" => "object",
-              "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Region"}}
-            },
-            handler: &__MODULE__.search/2
-          }
-        ]
-      ]
-    )
+    forward("/mcp", to: McpHouse.Test.ModuleEcho)
 
     forward("/session",
       to: McpHouse.Server,
@@ -68,7 +41,6 @@ defmodule McpHouse.ServerPythonTest do
     end
 
     def principal(conn), do: conn.assigns[:client_id]
-    def search(args, _conn), do: {:ok, args}
 
     def echo(%{"text" => text}, _conn), do: {:ok, text}
   end

@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-10
 
 ### Added
+
+- Mount an application module with `use McpHouse.Server` and define its catalog in `tools/1`. Typed field helpers generate JSON Schema alongside support for complete schema maps.
 
 - Streamable HTTP clients can reject ordinary credentials before DNS with `request_headers_phase: :before_dns` and check admission for each wire attempt, including retirement, before DNS or dialing with `:prepare_request`. The final cleanup header provider can still claim its grant immediately before the write.
 
